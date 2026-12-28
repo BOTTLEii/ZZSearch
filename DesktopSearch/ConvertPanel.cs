@@ -63,7 +63,7 @@ partial class Search {
             string paths=await SelectedPaths();
             if(!closed)OpenConversion(paths.Split(new[]{Environment.NewLine},StringSplitOptions.RemoveEmptyEntries));
         }catch(OperationCanceledException){message="选择已变更，已取消添加。";}
-        catch(Exception e){message="添加失败，"+e.Message;}
+        catch(Exception e){LocalDiagnostics.Error(DiagnosticEvent.AddFiles,e);message="添加失败，"+e.Message;}
         finally{
             copying=false;
             if(!closed){Selection();if(message!=null)Text("Selected",message);}
@@ -88,6 +88,7 @@ sealed class ConvertPanel {
         }
         internal string Source;
         [DataMember(Name="queued")] internal int Queued {get;set;}
+        [DataMember(Name="failure")] internal int Failure {get;set;}
         [DataMember(Name="error")] internal string Error {get;set;}
         [DataMember(Name="notice")] internal string Notice {get;set;}
         [DataMember(Name="outputs")] internal string[] Outputs {get;set;}
@@ -205,7 +206,7 @@ sealed class ConvertPanel {
             try{
                 if(path==null || !File.Exists(path))throw new IOException("结果文件已移动或不可访问");
                 Process.Start("explorer.exe","/select,\""+path+"\"");
-            }catch(Exception e){Message(e.Message);}
+            }catch(Exception e){FileActions.Report("Open",e);Message(e.Message);}
         };
         Window.Closing+=(s,e)=>{
             if(Running){e.Cancel=true;closeAfter=true;Cancel();}
@@ -360,6 +361,7 @@ sealed class ConvertPanel {
             if(repeat || Files[i].Error!=null)Files[i].SetResult(null);
         cancel=false;Running=true;Update();
         string error=null;
+        var failures=new int[7];
         try{
             var args=new List<string>{"--to",target};
             if(builtin.IsChecked==true)args.Add("--builtin");
@@ -404,15 +406,21 @@ sealed class ConvertPanel {
                             foreach(var row in pending)Files[row.index].SetResult(item);
                         }else Files[file.index].SetResult(item);
                         int count=merge?pending.Length:1;
-                        if(item.Error==null){done+=count;lastOutput=item.Output;}else failed+=count;
+                        if(item.Error==null){done+=count;lastOutput=item.Output;}
+                        else{
+                            failed+=count;
+                            failures[item.Failure>=0 && item.Failure<failures.Length?item.Failure:0]+=count;
+                        }
                         progress.Value=done+failed;
                         Message((done+failed)+" / "+Files.Count+"    "+item.Name);
                     }));
                 }
                 return queued>0;
             }));
-        }catch(Exception e){error=e.Message;}
+        }catch(Exception e){LocalDiagnostics.Error(DiagnosticEvent.Conversion,e);error=e.Message;}
         finally{
+            for(int i=0;i<failures.Length;i++)
+                if(failures[i]>0)LocalDiagnostics.Error(DiagnosticEvent.ConversionFailed,null,i,failures[i]);
             Running=false;Update();
             if(error!=null)Message("转换中断，"+error);
             else if(cancel && done+failed<Files.Count)Message("已取消，已完成 "+done+" 项，可继续未完成项。");
@@ -447,7 +455,7 @@ static partial class Service {
                 using(stop.Token.Register(delegate{
                     try{if(!child.HasExited)child.Kill();}
                     catch(InvalidOperationException){return;}
-                    catch(System.ComponentModel.Win32Exception e){Trace.TraceWarning("无法停止 PDF 预览："+e.Message);}
+                    catch(System.ComponentModel.Win32Exception e){LocalDiagnostics.Error(DiagnosticEvent.Preview,e,2);}
                 })){
                     var stream=child.StandardInput.BaseStream;
                     stream.Write(BitConverter.GetBytes(input.Length),0,4);
@@ -459,7 +467,7 @@ static partial class Service {
                     if(stop.IsCancellationRequested)throw new TimeoutException("PDF 预览超时");
                 }
             }
-        });
+        },token);
     }
     // 各段独立解压，写入时共用一个独占句柄，不在托管堆保留完整的转换程序。
     static void WriteConverter(FileStream output){
@@ -485,7 +493,7 @@ static partial class Service {
                 throw new InvalidDataException("转换引擎校验失败");
         }
     }
-    static void WithConverter(string mode,Dictionary<string,string> programs,Action<Process> work){
+    static void WithConverter(string mode,Dictionary<string,string> programs,Action<Process> work,CancellationToken cancel=default(CancellationToken)){
         string dir=Path.Combine(Path.GetTempPath(),"ZZConvert-"+Guid.NewGuid().ToString("N"));
 #if ISOLATED_TEST
         LastConversionDirectory=dir;
@@ -519,7 +527,11 @@ static partial class Service {
                     work(child);
                 }finally{
                     try{child.StandardInput.Close();}
-                    finally{if(!child.WaitForExit(5000)){child.Kill();child.WaitForExit();}}
+                    finally{
+                        if(!child.WaitForExit(5000)){child.Kill();child.WaitForExit();}
+                        if(child.ExitCode!=0 && !cancel.IsCancellationRequested)
+                            LocalDiagnostics.Error(mode=="--preview-pdf"?DiagnosticEvent.PreviewExit:DiagnosticEvent.ConversionExit,null,0,child.ExitCode);
+                    }
                 }
                 if(child.ExitCode!=0)throw new IOException("转换引擎退出码 "+child.ExitCode);
             }

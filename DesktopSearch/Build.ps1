@@ -77,7 +77,7 @@ try {
     }
     if(!$Standalone -and !$IsolatedTest){$build+='/win32icon:ZZSearch.ico','..\EverythingStudy\LocationStress.cs'}
     $build+='/resource:ZZSearch.ico,ZZSearch.ico'
-    $build+=@('Space.cs','SpaceMap.cs','SpaceCheck.cs','/resource:Space.xaml,Space.xaml','Dialogs.cs','/resource:Dialog.xaml,Dialog.xaml')
+    $build+=@('Diagnostics.cs','Space.cs','SpaceMap.cs','SpaceCheck.cs','/resource:Space.xaml,Space.xaml','Dialogs.cs','/resource:Dialog.xaml,Dialog.xaml')
     $build+='PreviewCheck.cs','FilePreview.cs','/reference:System.IO.Compression.dll','/reference:System.Xml.Linq.dll'
     $kits=Get-ItemPropertyValue 'HKLM:\SOFTWARE\Microsoft\Windows Kits\Installed Roots' KitsRoot10 -ErrorAction SilentlyContinue
     if($kits -and !$Standalone -and !$IsolatedTest){

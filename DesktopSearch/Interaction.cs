@@ -36,7 +36,7 @@ static class SearchInstance {
         }
         return IntPtr.Zero;
     }
-    internal static int Run(Func<int> start,string suffix=""){
+    internal static int Run(Func<int> start,string suffix="",DiagnosticEvent? kind=null){
         string name;
         using(var user=WindowsIdentity.GetCurrent())name="ZZSearch."+user.User.Value;
         name+=suffix;
@@ -60,10 +60,13 @@ static class SearchInstance {
                 Thread.Sleep(40);
             }
             try{
-                var settings=new HwndSourceParameters(name){
-                    ParentWindow=MessageOnly,WindowStyle=0,HwndSourceHook=Receive
+                Func<int> open=delegate{
+                    var settings=new HwndSourceParameters(name){
+                        ParentWindow=MessageOnly,WindowStyle=0,HwndSourceHook=Receive
+                    };
+                    using(var receiver=new HwndSource(settings))return start();
                 };
-                using(var receiver=new HwndSource(settings))return start();
+                return kind.HasValue?LocalDiagnostics.Run(kind.Value,open):open();
             }finally{
                 Activate=null;
                 mutex.ReleaseMutex();
@@ -142,8 +145,8 @@ static partial class Service {
         const int UseImmersiveDarkMode=20;
         int value=(bool)window.GetValue(DarkTitleBar)?1:0;
         // 旧系统不支持深色标题栏时保留系统外观，客户区照常切换。
-        if(DwmSetWindowAttribute(hwnd,UseImmersiveDarkMode,ref value,sizeof(int))<0 && value!=0)
-            System.Diagnostics.Trace.TraceWarning("当前系统不支持深色标题栏。");
+        int hr=DwmSetWindowAttribute(hwnd,UseImmersiveDarkMode,ref value,sizeof(int));
+        if(hr<0 && value!=0)LocalDiagnostics.Error(DiagnosticEvent.TitleBar,null,0,hr);
     }
     static void SetTaskbarGroup(Window window){
         var hwnd=new WindowInteropHelper(window).Handle;
@@ -157,7 +160,7 @@ static partial class Service {
     }
     static void UpdateTaskbarGroup(IntPtr hwnd,GroupAction action){
         try{TaskbarGroup(hwnd,action);}
-        catch(COMException e){System.Diagnostics.Trace.TraceWarning("任务栏属性不可用，沿用窗口图标。"+e.Message);}
+        catch(COMException e){LocalDiagnostics.Error(DiagnosticEvent.Taskbar,e);}
     }
     internal static string CheckTaskbarIcon(Window window){
         var hwnd=new WindowInteropHelper(window).EnsureHandle();
@@ -205,7 +208,7 @@ partial class Search {
                 key.SetValue(prefix+"Height",(int)Math.Round(normal.Height));
             }
             previous=normal;
-        }catch(Exception e){System.Diagnostics.Trace.TraceWarning("无法保存窗口尺寸："+e.Message);}
+        }catch(Exception e){LocalDiagnostics.Error(DiagnosticEvent.Settings,e,4);}
     }
     [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr hwnd);
     ContextMenu TrayMenu(Forms.NotifyIcon tray){
@@ -244,6 +247,7 @@ partial class Search {
             win.Closing+=async (s,e)=>{
                 if(!inTray && win.IsLoaded)RememberWindowSize(win.RestoreBounds.Size);
                 if(exiting){
+                    LocalDiagnostics.Record(DiagnosticEvent.Closing);
                     if(hotkeySource!=null)Hotkey(false,false);
                     return;
                 }
@@ -260,8 +264,18 @@ partial class Search {
         exiting=true;
         win.Close();
     }
+    // 仅在卡顿和严重故障时采样，由后台线程读取，不接触 WPF 控件。
+    int Activity(){
+        int flags=(inTray?1:0) | (preparing?2:0) | (gate.CurrentCount==0?4:0) | (sorting?8:0) |
+            (loading?16:0) | (polling?32:0) | (fileActionActive || copying?64:0) | (spaceWindow!=null?128:0);
+#if PORTABLE
+        if(converter!=null)flags|=256;
+#endif
+        return flags;
+    }
     void FirstOpen(object sender,RoutedEventArgs e){
         win.Loaded-=FirstOpen;
+        LocalDiagnostics.WindowReady(Activity);
         ResumeSearch();
     }
     void ActivateSearch(){
@@ -271,7 +285,7 @@ partial class Search {
         if(resume)win.Show();
         if(win.WindowState==WindowState.Minimized)SystemCommands.RestoreWindow(win);
         win.Activate();input.Focus();input.SelectAll();
-        if(resume)ResumeSearch();
+        if(resume){LocalDiagnostics.Changed(DiagnosticEvent.Resumed);ResumeSearch();}
     }
     async void ResumeSearch(){
         if(detection==null || detection.IsCompleted)detection=DetectLocations();
@@ -289,6 +303,7 @@ partial class Search {
     }
     async Task HideSearch(){
         inTray=true;
+        LocalDiagnostics.Changed(DiagnosticEvent.Tray);
         ClearPreview();
         timer.Stop();
         win.Hide();
@@ -309,7 +324,10 @@ partial class Search {
             hasQuery=false;
             await Request<int[]>(5,Args(id,"page-progress\n"));
         }catch(Exception e){
-            if(version==id)Text("IndexStatus","释放搜索会话失败，"+e.Message);
+            if(version==id){
+                LocalDiagnostics.Error(DiagnosticEvent.Release,e);
+                Text("IndexStatus","释放搜索会话失败，"+e.Message);
+            }
         }finally{gate.Release();}
     }
 
@@ -330,6 +348,7 @@ partial class Search {
         if(enable && hotkeySource==null){
             var source=HwndSource.FromHwnd(new WindowInteropHelper(win).Handle);
             if(source==null || !RegisterHotKey(source.Handle,HotkeyId,0x4003,0x20)){
+                LocalDiagnostics.Error(DiagnosticEvent.Hotkey,source==null?null:new Win32Exception(),1);
                 useHotkey=false;
                 Text("Selected","无法注册 Ctrl+Alt+空格，请检查快捷键是否被占用。");
                 return;
@@ -338,7 +357,9 @@ partial class Search {
             source.AddHook(OnMessage);
         }else if(!enable && hotkeySource!=null){
             if(!UnregisterHotKey(hotkeySource.Handle,HotkeyId) && persist){
-                Text("Selected","无法注销快捷键，"+new Win32Exception().Message);
+                var error=new Win32Exception();
+                LocalDiagnostics.Error(DiagnosticEvent.Hotkey,error,2);
+                Text("Selected","无法注销快捷键，"+error.Message);
                 return;
             }
             hotkeySource.RemoveHook(OnMessage);
@@ -394,7 +415,7 @@ partial class Search {
                     try{entry.IsEnabled=single && item.IsFolder && opening && Clipboard.ContainsFileDropList();}
                     catch(ExternalException e){
                         entry.IsEnabled=false;
-                        System.Diagnostics.Trace.TraceWarning("无法检查剪贴板："+e.Message);
+                        FileActions.Report("Paste",e);
                     }
                     break;
                 case "OpenWith":
@@ -474,7 +495,7 @@ partial class Search {
                 }
             }
         }catch(OperationCanceledException){message="选择已变更，已取消复制";}
-        catch(Exception ex){message="复制失败，"+ex.Message;}
+        catch(Exception ex){FileActions.Report(action,ex);message="复制失败，"+ex.Message;}
         finally{
             copying=false;
             if(!closed){Selection();if(message!=null)Text("Selected",message);}

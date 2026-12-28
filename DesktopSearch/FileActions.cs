@@ -12,6 +12,10 @@ using System.Windows.Interop;
 
 // 菜单、命令与确认由窗口负责，仅把具体文件操作交给当前用户的 Windows 文件接口。
 static class FileActions {
+    static readonly string[] operations={"Open","Folder","OpenWith","Properties","Rename","Recycle","Paste","Copy","CopyName","CopyFiles","Cut"};
+    internal static void Report(string action,Exception error){
+        LocalDiagnostics.Error(DiagnosticEvent.FileAction,error,Array.IndexOf(operations,action)+1);
+    }
     const string Effect="Preferred DropEffect";
     internal static DataObject FileList(string[] paths,bool cut){
         var files=new StringCollection();
@@ -80,6 +84,7 @@ static class FileActions {
                 if(now.GetType()!=original.GetType() || now.CreationTimeUtc!=stamp)throw new IOException("项目已变更，请刷新。");
                 dialog.DialogResult=Rename(path,input.Text)!=path;
             }catch(Exception e){
+                Report("Rename",e);
                 var error=(TextBlock)dialog.FindName("Error");
                 error.Text=e.Message;error.Visibility=Visibility.Visible;
                 input.Focus();

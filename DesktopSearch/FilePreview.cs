@@ -111,7 +111,10 @@ partial class Search {
             Get<Button>("ExpandPreview").IsEnabled=result.Picture!=null || result.Content!=null;
             Text("PreviewHint",result.Message??"");
         }catch(Exception error){
-            if(request==previewRequest)Text("PreviewHint",FilePreview.Error(error));
+            if(request==previewRequest){
+                LocalDiagnostics.Error(DiagnosticEvent.Preview,error);
+                Text("PreviewHint",FilePreview.Error(error));
+            }
         }finally{
             if(request==previewRequest)previewRequest=null;
             request.Dispose();
@@ -186,7 +189,7 @@ sealed class FilePreview {
             }
 #elif PDF_PREVIEW
             try{return Pdf(stream,token).GetAwaiter().GetResult();}
-            catch(TypeLoadException){return Hint("系统缺少 PDF 组件，请使用单文件版");}
+            catch(TypeLoadException e){LocalDiagnostics.Error(DiagnosticEvent.Preview,e,1);return Hint("系统缺少 PDF 组件，请使用单文件版");}
 #else
             return Hint("请使用单文件版预览 PDF");
 #endif

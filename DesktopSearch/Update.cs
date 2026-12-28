@@ -133,8 +133,8 @@ sealed class SearchUpdate {
             foreach(string file in new[]{"latest.json","latest.json.sig","download.tmp",Path.GetFileName(program)})
                 File.Delete(Path.Combine(dir,file));
             Directory.Delete(dir);
-        }catch(IOException e){Trace.WriteLine(e);}
-        catch(UnauthorizedAccessException e){Trace.WriteLine(e);}
+        }catch(IOException e){ReportApply(11,e);}
+        catch(UnauthorizedAccessException e){ReportApply(11,e);}
     }
     internal string Download(Action<int> progress,CancellationToken cancel){
         string dir=Stage(Guid.NewGuid().ToString("N"));
@@ -177,6 +177,14 @@ sealed class SearchUpdate {
             }
         });
     }
+    // 独立的更新回归程序只编译本文件，不随附窗口诊断。
+    static void ReportApply(int step,Exception error){
+#if PORTABLE
+        if(step==10)LocalDiagnostics.Record(DiagnosticEvent.UpdateInstalled);
+        else if(step==8)LocalDiagnostics.Record(DiagnosticEvent.UpdateRollback,step);
+        else LocalDiagnostics.Error(step==6 || step==7?DiagnosticEvent.UpdateRollback:DiagnosticEvent.UpdateApply,error,step);
+#endif
+    }
     // 目标只能是临时目录上一级的同名旧程序，替换前再次核对签名和两份程序。
     internal static int Apply(string[] args){
         var dir=new DirectoryInfo(Path.GetDirectoryName(program));
@@ -187,38 +195,50 @@ sealed class SearchUpdate {
         string id=guid.ToString("N"),target=Helper(dir.Parent.FullName);
         string file=Path.Combine(dir.FullName,"download.tmp"),backup=Path.Combine(dir.FullName,"previous.bak");
         bool replaced=false;
+        int step=1;
         try{
             Process parent=null;
             try{parent=Process.GetProcessById(pid);}catch(ArgumentException){}
             using(parent){
                 if(parent!=null && !parent.WaitForExit(120000))throw new IOException("原程序仍在退出，请稍后重试。");
             }
+            step=2;
             var release=ReadLocal(dir.FullName,false);
             if(release==null || File.Exists(backup) || Hash(program)!=Hash(target) ||
                (File.GetAttributes(target)&FileAttributes.ReparsePoint)!=0)
                 throw new IOException("原程序已更改或更新版本不正确。");
             release.VerifyFile(file);
             using(var ready=new EventWaitHandle(false,EventResetMode.ManualReset,Signal(id))){
+                step=3;
                 File.Replace(file,target,backup);
                 replaced=true;
                 try{
+                    step=4;
                     release.VerifyFile(target);
+                    step=5;
                     using(var child=Start(target,"--updated "+id)){
                         // 等待窗口实际加载，允许用户处理索引授权提示，不能强制终止仍在启动的进程。
                         while(!ready.WaitOne(500)){
                             if(child.HasExited && !ready.WaitOne(0))throw new IOException("新版在窗口加载前退出。");
                         }
                     }
-                }catch{
+                }catch(Exception failure){
+                    ReportApply(step,failure);
+                    step=6;
                     File.Replace(backup,target,null);
                     replaced=false;
+                    step=7;
                     using(Start(target,"")){}
+                    step=8;
                     throw;
                 }
+                step=9;
                 File.Delete(backup);
             }
+            ReportApply(10,null);
             return 0;
         }catch(Exception ex){
+            ReportApply(step,step==8?null:ex);
             string message=ex.Message+"\n"+(replaced?"旧版备份位置："+backup:"原版本已保留，请关闭其他窗口后重试。");
 #if ISOLATED_TEST
             Console.Error.WriteLine(message);
@@ -243,7 +263,8 @@ partial class Search {
         menu.IsEnabled=true;
         menu.Items.Add(Entry(updating?updateItem.Header.ToString():"检查更新…",updating?null:(Action)(()=>CheckUpdate(true))));
         menu.Items.Add(Entry("每天自动检查",delegate{
-            Registry.SetValue(UpdateKey,"AutoCheck",AutoUpdate?0:1);
+            try{Registry.SetValue(UpdateKey,"AutoCheck",AutoUpdate?0:1);}
+            catch(Exception e){LocalDiagnostics.Error(DiagnosticEvent.Settings,e,6);Dialogs.Info(e.Message,"无法保存更新设置",win);}
         },AutoUpdate));
         return menu;
     }
@@ -294,6 +315,7 @@ partial class Search {
     async void CheckUpdate(bool manual){
         if(updating || exiting || closed)return;
         string dir=null;
+        int step=1;
         updating=true;
         updateItem.IsEnabled=false;
         updateItem.Header="正在检查更新…";
@@ -320,15 +342,17 @@ partial class Search {
                 "\n仅更新当前单文件程序，已安装的后台服务保持不变。";
             if(!Dialogs.Confirm(prompt,title,"下载并重启",win))return;
             if(converter!=null || spaceWindow!=null)throw new InvalidOperationException("请先完成任务并关闭格式转换和空间分析窗口。");
+            step=2;
             dir=await DownloadUpdate(release);
             if(dir==null || exiting || closed)return;
             if(converter!=null || spaceWindow!=null)throw new InvalidOperationException("请关闭格式转换和空间分析窗口后重试。");
+            step=3;
             SearchUpdate.Install(dir);
             dir=null;
             ExitSearch();
         }catch(Exception ex){
+            LocalDiagnostics.Error(DiagnosticEvent.Update,ex,step);
             if(manual && !closed)Dialogs.Info(ex.Message,"ZZ Search 更新",win);
-            else Trace.WriteLine(ex);
         }finally{
             if(dir!=null)SearchUpdate.Cleanup(dir);
             updating=false;

@@ -30,7 +30,7 @@ partial class Search {
                 }));
                 menu.Items.Add(Entry("清除后台服务缓存…",delegate{Service.Manage("service-cache");}));
             }
-        }catch(Exception e){menu.Items.Add(Entry("无法读取服务状态，"+e.Message,null));}
+        }catch(Exception e){LocalDiagnostics.Error(DiagnosticEvent.Management,e);menu.Items.Add(Entry("无法读取服务状态，"+e.Message,null));}
         menu.Items.Add(new Separator());
         // 正在使用的本地缓存要等引擎保存快照并退出后再清理。
         Action<string,string,bool> cache=(title,action,active)=>{
@@ -107,7 +107,12 @@ static partial class Service {
     [DllImport("kernel32.dll",ExactSpelling=true,SetLastError=true)]
     static extern IntPtr GetProcAddress(IntPtr module,string name);
     [UnmanagedFunctionPointer(CallingConvention.Winapi)]
-    delegate int RunIndex(ulong high,ulong low,int scan);
+    delegate int RunIndex(ulong high,ulong low,int scan,PanicCallback report);
+    [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+    delegate void PanicCallback(int source,int line,int column);
+    // 原生计算线程可能比管道线程活得更久，回调随模块保留到进程退出。
+    static readonly PanicCallback reportPanic=(source,line,column)=>
+        LocalDiagnostics.Record(DiagnosticEvent.RustPanic,source,line,column);
 
     static RunIndex LoadIndex(string file){
         if((File.GetAttributes(file)&FileAttributes.ReparsePoint)!=0)throw new IOException("本地索引库路径无效。");
@@ -119,7 +124,7 @@ static partial class Service {
             const uint LoadLibrarySearchSystem32=0x800;
             var module=LoadLibraryEx(file,IntPtr.Zero,LoadLibrarySearchSystem32);
             if(module==IntPtr.Zero)throw new Win32Exception(Marshal.GetLastWin32Error());
-            var entry=GetProcAddress(module,"zz_search_index");
+            var entry=GetProcAddress(module,"zz_search_index_report");
             if(entry==IntPtr.Zero)throw new Win32Exception(Marshal.GetLastWin32Error());
             // 引擎的计算线程池可能晚于管道线程退出，模块由系统在进程结束时统一卸载。
             return (RunIndex)Marshal.GetDelegateForFunctionPointer(entry,typeof(RunIndex));
@@ -144,9 +149,14 @@ static partial class Service {
                 catch(IOException){if(!File.Exists(file))throw;}
             }finally{if(written)File.Delete(temp);}
         }
+        LocalDiagnostics.Record(DiagnosticEvent.LoadIndex);
         var run=LoadIndex(file);
         ulong high=Convert.ToUInt64(nonce.Substring(0,16),16),low=Convert.ToUInt64(nonce.Substring(16),16);
-        localIndex=Task.Factory.StartNew(()=>run(high,low,Scanning?1:0),
+        localIndex=Task.Factory.StartNew(()=>{
+            int code=run(high,low,Scanning?1:0,reportPanic);
+            if(code!=0)LocalDiagnostics.Record(DiagnosticEvent.EngineExit,code);
+            return code;
+        },
             System.Threading.CancellationToken.None,TaskCreationOptions.LongRunning,TaskScheduler.Default);
     }
     static Process Launch(string file,byte[] expected){
@@ -161,19 +171,32 @@ static partial class Service {
     static void Stop(){
         if(localIndex==null && engine==null)return;
         using(engine){
-            if(engine!=null && engine.HasExited)return;
+            if(engine!=null && engine.HasExited){
+                LocalDiagnostics.EngineExited(engine);
+                return;
+            }
             // 仍通过关闭命令保存快照，等待管道线程退出后才能清理缓存。
+            var probe=new LocalDiagnostics.PipeProbe();
             try{
                 if(localIndex==null || !localIndex.IsCompleted){
-                    var closing=Task.Run(()=>Call<bool>(13,""));
+                    probe.Start();
+                    var closing=Task.Run(()=>Call<bool>(13,"",null,null,ref probe));
                     if(!closing.Wait(15000))throw new TimeoutException("保存索引超时。");
+                    probe.Completed(13);
                 }
-            }catch(AggregateException e){throw e.GetBaseException();}
-            finally{
+            }catch(AggregateException e){
+                var error=e.GetBaseException();
+                probe.Failed(13,error);
+                throw error;
+            }catch(TimeoutException e){
+                probe.Failed(13,e);
+                throw;
+            }finally{
                 if(localIndex!=null){
                     if(!localIndex.Wait(3000))throw new TimeoutException("本地索引未能及时退出。");
                     if(localIndex.Result!=0)throw new Win32Exception(localIndex.Result);
-                }else engine.WaitForExit(3000);
+                }else if(engine.WaitForExit(3000))LocalDiagnostics.EngineExited(engine);
+                else LocalDiagnostics.Error(DiagnosticEvent.EngineStopTimeout);
             }
         }
     }
@@ -193,13 +216,19 @@ static partial class Service {
             Dialogs.Info(result,"ZZ Search");
             return true;
         }catch(Exception e){
-            if(!Cancelled(e))Dialogs.Info(e.Message,"无法完成操作");
+            if(!Cancelled(e)){
+                LocalDiagnostics.Error(DiagnosticEvent.Management,e);
+                Dialogs.Info(e.Message,"无法完成操作");
+            }
             return false;
         }
     }
     static bool ServiceAvailable(){
         try{
-            if(!Running)return false;
+            if(!Running){
+                if(Exists)LocalDiagnostics.Record(DiagnosticEvent.ServiceStopped);
+                return false;
+            }
             // 服务状态为运行中时，管道仍可能尚未就绪。验证进程后才采用共享索引。
             using(var pipe=NewPipe()){
                 pipe.Connect(800);
@@ -209,7 +238,7 @@ static partial class Service {
         }catch(Exception e){
             if(!(e is IOException || e is TimeoutException || e is UnauthorizedAccessException ||
                 e is InvalidOperationException || e is Win32Exception || e is System.Security.SecurityException))throw;
-            Console.Error.WriteLine("无法连接后台服务，将启动本地索引。"+e.Message);
+            LocalDiagnostics.Error(DiagnosticEvent.ServiceUnavailable,e);
             return false;
         }
     }
@@ -241,15 +270,20 @@ static partial class Service {
                     if(refusal!=0)throw new Win32Exception(refusal);
 #endif
                     engine=Launch(file,expected);
+                    LocalDiagnostics.Record(DiagnosticEvent.ElevatedEngine);
+                    LocalDiagnostics.TrackEngine(engine);
                 }catch(Win32Exception e){
                     // 仅在请求提权被取消或拒绝时回退，程序内容校验失败必须终止。
                     if(!Cancelled(e) && e.NativeErrorCode!=5)throw;
+                    LocalDiagnostics.Record(DiagnosticEvent.ElevationDeclined,e.NativeErrorCode);
                     choice="scan";
                 }
             }
+            LocalDiagnostics.Record(UsingService?DiagnosticEvent.Service:Scanning?DiagnosticEvent.Scan:DiagnosticEvent.Fast);
             if(!UsingService && engine==null)StartLocal(admin);
             return Search.Main(args);
         }finally{
+            LocalDiagnostics.Record(DiagnosticEvent.Stopping);
             try{Stop();}finally{
                 Cleanup(folder,file,created,written);
             }
@@ -377,10 +411,13 @@ static partial class Service {
         }
         if(verify)return 0;
         if(args.Length>0 && args[0]=="--verify-release")return SearchUpdate.VerifyRelease();
-        if(args.Length>0 && args[0]=="--apply-update")return SearchUpdate.Apply(args);
+        if(args.Length>0 && args[0]=="--apply-update")
+            return LocalDiagnostics.Run(DiagnosticEvent.UpdateHelper,()=>SearchUpdate.Apply(args));
         bool test=args.Contains("--self-test");
         try{
 #if ISOLATED_TEST
+            if(test && args.Contains("--diagnostics-check"))return LocalDiagnostics.Check();
+            if(test && args.Contains("--with-diagnostics"))return LocalDiagnostics.Run(DiagnosticEvent.Portable,()=>Run(args,true));
             if(test && args.Contains("--safety-check"))return CheckCleanup();
             if(test && args.Contains("--instance-check"))
                 return SearchInstance.Run(()=>args.Contains("--child")?2:CheckInstance());
@@ -393,14 +430,16 @@ static partial class Service {
             }
 #endif
             if(args.Length==1 && args[0].StartsWith("--admin-",StringComparison.Ordinal))
-                return ConfirmAdmin(args[0].Substring(8));
+                return LocalDiagnostics.Run(DiagnosticEvent.AdminHelper,()=>ConfirmAdmin(args[0].Substring(8)));
             if(test)return Run(args,true);
             // 独立空间窗口不唤起托盘搜索，旧服务的本地回退仍使用自己的实例。
             string instance=args.Contains("--space-local")?".Space":args.Contains("--space")?".SpaceAuto":"";
-            int code=SearchInstance.Run(()=>Run(args,false),instance);
+            var kind=instance==""?DiagnosticEvent.Portable:DiagnosticEvent.SpaceWindow;
+            int code=SearchInstance.Run(()=>Run(args,false),instance,kind);
             if(ClearOnExit!=null){
                 // 搜索窗口的 Dispatcher 已退出，清理确认框需要独立的 STA 线程。
-                var cleanup=new System.Threading.Thread(()=>Manage(ClearOnExit));
+                var cleanup=new System.Threading.Thread(()=>LocalDiagnostics.Run(DiagnosticEvent.CacheCleanup,
+                    ()=>Manage(ClearOnExit)?0:1));
                 cleanup.SetApartmentState(System.Threading.ApartmentState.STA);
                 cleanup.Start();
                 cleanup.Join();
@@ -408,7 +447,10 @@ static partial class Service {
             return code;
         }catch(Exception e){
             if(test)File.WriteAllText("PortableError.log",e.ToString());
-            else Dialogs.Info(e.Message,"ZZ Search");
+            else{
+                LocalDiagnostics.StartupFailure(DiagnosticEvent.Portable,e);
+                Dialogs.Info(e.Message,"ZZ Search");
+            }
             return 1;
         }
     }

@@ -629,6 +629,21 @@ fn worker_options(args: Vec<String>) -> Result<Options> {
     Ok(options)
 }
 
+// 仅把有限的错误分类交给窗口统计，详细错误仍只用于单项提示。
+fn failure_code(error: &(dyn Error + 'static)) -> u8 {
+    match error.downcast_ref::<ConversionError>() {
+        Some(ConversionError::Unsupported(..)) => 1,
+        Some(ConversionError::ExternalDisabled(..)) => 2,
+        Some(ConversionError::InputTooLarge(..)) => 3,
+        None => match error.downcast_ref::<io::Error>().map(io::Error::kind) {
+            Some(io::ErrorKind::PermissionDenied) => 4,
+            Some(io::ErrorKind::NotFound) => 5,
+            Some(_) => 6,
+            None => 0,
+        },
+    }
+}
+
 // 窗口逐项确认输出。首项完成就发送进度，不等待整组中最慢的文件。
 fn worker(input: impl BufRead, mut output: impl Write) -> io::Result<()> {
     let mut send = |result: Result<Success>, queued: usize| {
@@ -636,7 +651,7 @@ fn worker(input: impl BufRead, mut output: impl Write) -> io::Result<()> {
             Ok(item) => {
                 json!({"output":item.outputs[0],"outputs":item.outputs,"notice":item.notice})
             }
-            Err(err) => json!({"error":err.to_string()}),
+            Err(err) => json!({"error":err.to_string(), "failure":failure_code(err.as_ref())}),
         };
         if queued > 0 {
             reply["queued"] = json!(queued);
@@ -1095,6 +1110,9 @@ mod tests {
         assert_eq!(replies[0]["queued"], 2);
         assert_eq!(replies[1]["queued"], 1);
         assert!(replies[1]["error"].is_string());
+        assert_eq!(replies[1]["failure"], 0);
+        assert_eq!(failure_code(&ConversionError::InputTooLarge(1)), 3);
+        assert_eq!(failure_code(&io::Error::from(io::ErrorKind::NotFound)), 5);
         assert!(replies[2].get("queued").is_none());
         assert!(!bad.with_extension("json").exists());
         for (i, path, id) in [(0, first, "1"), (2, last, "3")] {

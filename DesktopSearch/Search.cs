@@ -130,16 +130,23 @@ static partial class Service {
         }
     }
     public static T Call<T>(byte command,string keyword,Action<int> mark=null,Func<bool> stale=null) {
+        var probe=new LocalDiagnostics.PipeProbe();
+        return Call<T>(command,keyword,mark,stale,ref probe);
+    }
+    internal static T Call<T>(byte command,string keyword,Action<int> mark,Func<bool> stale,ref LocalDiagnostics.PipeProbe probe){
         // 服务端的 4097 字节请求上限还包括一个命令字节。
         int bytes=Encoding.UTF8.GetByteCount(keyword);
         if(bytes>4096)throw new IOException("查询条件过长，请缩短查询或移除部分目录。");
         // 核对服务进程后才发送关键词，读取一帧并确认接收。
         // 查询可能在等待工作线程或管道期间被取代。只在写入前取消，已发送的帧必须读完并确认。
         if(stale!=null && stale())throw new OperationCanceledException();
+        probe.Enter(1);
         using(var p=NewPipe()) {
             p.Connect(3500);
+            probe.Enter(2);
             if(mark!=null)mark(1);
             Verify(p);
+            probe.Enter(3);
             if(mark!=null)mark(2);
             if(stale!=null && stale())throw new OperationCanceledException();
             // 长度、命令和查询一次写入。响应状态码与正文共用缓冲区，完成确认后才反序列化。
@@ -148,14 +155,20 @@ static partial class Service {
             frame[4]=command;
             Encoding.UTF8.GetBytes(keyword,0,keyword.Length,frame,5);
             p.Write(frame,0,frame.Length);
+            probe.Enter(4);
             var r=new BinaryReader(p);
             int len=r.ReadInt32();
+            probe.Enter(5);
             if(mark!=null)mark(3);
             if(len<1 || len>8388608) throw new InvalidDataException("服务响应长度错误");
             byte[] data=r.ReadBytes(len);
             if(data.Length!=len)throw new EndOfStreamException();
             p.Write(acknowledge,0,acknowledge.Length);
-            if(data[0]!=0)throw new IOException(Encoding.UTF8.GetString(data,1,len-1));
+            if(data[0]!=0){
+                probe.Reason=data[0]<=10?data[0]:1;
+                throw new IOException(Encoding.UTF8.GetString(data,1,len-1));
+            }
+            probe.Enter(6);
             return Reply<T>.Read(data);
         }
     }
@@ -473,7 +486,7 @@ class Hit : INotifyPropertyChanged {
         // 即使任务恰好在属性读取期间结束，也要等绑定接收占位值后再通知。
         await Task.Yield();
         try{await work;}
-        catch(Exception error){Trace.TraceWarning("读取文件类型失败："+error.Message);return;}
+        catch(Exception error){LocalDiagnostics.Error(DiagnosticEvent.FileType,error);return;}
         // 读取期间可能已经换词或滚出视口，不能把旧图标写到新文件上。
         if(pendingType!=work || !Ready)return;
         var changed=PropertyChanged;
@@ -501,7 +514,7 @@ class Hit : INotifyPropertyChanged {
             if(data.icon!=IntPtr.Zero)try{
                 icon=Imaging.CreateBitmapSourceFromHIcon(data.icon,Int32Rect.Empty,BitmapSizeOptions.FromEmptyOptions());
                 icon.Freeze();
-            }catch(ExternalException){icon=null;}
+            }catch(ExternalException e){LocalDiagnostics.Error(DiagnosticEvent.FileType,e,1);icon=null;}
             finally{DestroyIcon(data.icon);}
         }
         return Tuple.Create(kind,icon);
@@ -612,7 +625,7 @@ partial class Search {
                     if(items!=null)pair.List.AddRange(items.Where(x=>x.Length>0 && x.Length<=512).Distinct().Take(pair.List==history?30:100));
                 }
             }
-        }catch(Exception e){Text("Selected","无法读取搜索选项，"+e.Message);}
+        }catch(Exception e){LocalDiagnostics.Error(DiagnosticEvent.Settings,e,1);Text("Selected","无法读取搜索选项，"+e.Message);}
     }
     void SaveSettings(){
         // 无窗口自检不写用户配置。读写测试会显式指定隔离的注册表项。
@@ -633,7 +646,7 @@ partial class Search {
                 key.SetValue("Favorites",favorites.ToArray());
                 key.SetValue("History",history.ToArray());
             }
-        }catch(Exception e){Text("Selected","无法保存搜索选项，"+e.Message);}
+        }catch(Exception e){LocalDiagnostics.Error(DiagnosticEvent.Settings,e,2);Text("Selected","无法保存搜索选项，"+e.Message);}
     }
     void Remember(){
         historyIndex=-1;draft=null;
@@ -670,7 +683,7 @@ partial class Search {
             await Request<bool>(12,value);
             mode=value;
             if(save)SaveSettings();
-        }catch(Exception e){Text("IndexStatus","驻留设置失败，"+e.Message);}
+        }catch(Exception e){LocalDiagnostics.Error(DiagnosticEvent.Settings,e,3);Text("IndexStatus","驻留设置失败，"+e.Message);}
     }
     string SearchRequest(string q){
         var roots=Roots();
@@ -707,7 +720,7 @@ partial class Search {
         await gate.WaitAsync();
         try{
             var drives=await Request<object[][]>(14,drive.Substring(0,1));
-            ShowVolumes(drives);
+            ShowVolumes(drives,true);
         }finally{gate.Release();}
         await Update(false,true);
     }
@@ -747,7 +760,7 @@ partial class Search {
             item.Items.Add(info);
             var repair=Entry("重新建立 "+drive+" 索引",async delegate{
                 try{await RebuildVolume(drive);}
-                catch(Exception e){Dialogs.Info(e.Message+"\n使用后台服务时请确认服务已升级到支持分盘重建的版本。","无法重建 "+drive,win);}
+                catch(Exception e){LocalDiagnostics.Error(DiagnosticEvent.Rebuild,e);Dialogs.Info(e.Message+"\n使用后台服务时请确认服务已升级到支持分盘重建的版本。","无法重建 "+drive,win);}
             });
             repair.IsEnabled=!IsBuilding(row);
             item.Items.Add(repair);
@@ -759,7 +772,7 @@ partial class Search {
             try{
                 if(dialog.ShowDialog(win)==true)Dialogs.Info(await Diagnose(dialog.FileName),"文件索引检查",win);
             }
-            catch(Exception e){Dialogs.Info(e.Message,"检查失败",win);}
+            catch(Exception e){LocalDiagnostics.Error(DiagnosticEvent.Diagnose,e);Dialogs.Info(e.Message,"检查失败",win);}
         }));
         return menu;
     }
@@ -806,6 +819,7 @@ partial class Search {
             menu.Items.Add(Entry("记录最近 30 次搜索",delegate{remember=!remember;SaveSettings();},remember));
             menu.Items.Add(new Separator());
             menu.Items.Add(IndexMenu());
+            menu.Items.Add(DiagnosticsMenu());
 #if PORTABLE
             menu.Items.Add(ManagementMenu());
 #if !ISOLATED_TEST
@@ -879,7 +893,7 @@ partial class Search {
             }
             if(incomplete && rebuilding.Length==0)StartPrepare();
         }catch(Exception e){
-            if(id==version){Text("IndexStatus","自动更新中断，请按 F5 刷新");Get<TextBlock>("IndexStatus").ToolTip=e.Message;}
+            if(id==version){LocalDiagnostics.Error(DiagnosticEvent.Refresh,e);Text("IndexStatus","自动更新中断，请按 F5 刷新");Get<TextBlock>("IndexStatus").ToolTip=e.Message;}
         }finally{polling=false;}
     }
     Task RefreshResults(){return HoldRows(Update(false,true,true));}
@@ -1039,6 +1053,7 @@ partial class Search {
             }
         }catch(Exception ex){
             if(epoch==viewEpoch && id==version){
+                LocalDiagnostics.Error(DiagnosticEvent.Page,ex);
                 rows.WheelTarget=null;
                 Text("IndexStatus",ex.Message+"  F5 刷新");
                 foreach(var h in Visible())if(!h.Ready)h.Load(null,-1,0);
@@ -1387,6 +1402,7 @@ partial class Search {
                     sortColumn=column;sortDescending=descending;SaveSettings();
                     retry=true;
                 }else{
+                    LocalDiagnostics.Error(DiagnosticEvent.Sort,ex);
                     connected=false;
                     Text("Status","排序失败，按 F5 刷新。"+ex.Message);
                 }
@@ -1528,7 +1544,7 @@ partial class Search {
                     }catch(Exception ex){
                         if(!(ex is ThreadStartException || ex is System.Security.SecurityException ||
                             ex is OutOfMemoryException || ex is System.Threading.ThreadStateException))throw;
-                        Trace.TraceWarning("专用查询线程不可用，改用默认线程池："+ex.Message);
+                        LocalDiagnostics.Error(DiagnosticEvent.WorkerFallback,ex);
                         return Task.Run(call);
                     }
                 }
@@ -1555,17 +1571,26 @@ partial class Search {
     }
     // 服务忙碌时允许后续查询重试，避免窗口一直等候同一请求。
     static async Task<T> Request<T>(byte op,string q,Func<bool> stale=null){
+        var probe=new LocalDiagnostics.PipeProbe();
+        probe.Start();
 #if !PORTABLE || ISOLATED_TEST
         var calls=Volatile.Read(ref pipeTimings);
-        var work=calls==null?QueryWorker.Submit(stale!=null,()=>Service.Call<T>(op,q,null,stale)):MeasureCall<T>(op,q,calls,stale);
+        var work=calls==null?QueryWorker.Submit(stale!=null,()=>Service.Call<T>(op,q,null,stale,ref probe)):MeasureCall<T>(op,q,calls,stale);
 #else
-        var work=QueryWorker.Submit(stale!=null,()=>Service.Call<T>(op,q,null,stale));
+        var work=QueryWorker.Submit(stale!=null,()=>Service.Call<T>(op,q,null,stale,ref probe));
 #endif
         using(var timeout=new CancellationTokenSource()){
-            if(await Task.WhenAny(work,Task.Delay(30000,timeout.Token)).ConfigureAwait(false)!=work)
-                throw new TimeoutException("索引服务未在 30 秒内响应。");
-            timeout.Cancel();
-            return await work;
+            try{
+                if(await Task.WhenAny(work,Task.Delay(30000,timeout.Token)).ConfigureAwait(false)!=work)
+                    throw new TimeoutException("索引服务未在 30 秒内响应。");
+                timeout.Cancel();
+                var result=await work;
+                probe.Completed(op);
+                return result;
+            }catch(Exception ex){
+                probe.Failed(op,ex);
+                throw;
+            }
         }
     }
     const int PreviewInterval=140;
@@ -1614,7 +1639,7 @@ partial class Search {
                     if(recent.Count>32){frequency.Remove(recent[32]);recent.RemoveAt(32);}
                 }
             }
-        }catch(Exception ex){Dialogs.Info(ex.Message,"文件操作失败",win);}
+        }catch(Exception ex){FileActions.Report(action,ex);Dialogs.Info(ex.Message,"文件操作失败",win);}
         finally{fileActionActive=false;}
     }
     readonly Stopwatch recheckInterval=new Stopwatch();
@@ -1655,7 +1680,7 @@ partial class Search {
             }
         }catch(Exception ex){
             // 仅跳过本轮提前核验。普通查询仍会在原期限到达时丢弃旧记录。
-            System.Diagnostics.Trace.TraceWarning("分批权限核验中断："+ex.Message);
+            LocalDiagnostics.Error(DiagnosticEvent.Recheck,ex);
         }finally{Interlocked.Exchange(ref rechecking,0);}
     }
     // 小批次退让给前台。准备期间输入也可以得到已确认的结果。
@@ -1685,12 +1710,14 @@ partial class Search {
                 }
             }
         }catch(Exception ex){
+            LocalDiagnostics.Error(DiagnosticEvent.Prepare,ex);
             Text("IndexStatus","后台准备中断，按 F5 重试");
             Get<TextBlock>("IndexStatus").ToolTip=ex.Message;
             throw;
         }finally{preparing=false;}
     }
-    void ShowVolumes(object[][] drives){
+    void ShowVolumes(object[][] drives,bool manual=false){
+        LocalDiagnostics.Volumes(drives,manual);
         var letters=drives.Select(x=>Convert.ToString(x[0]).TrimEnd('\\')+"\\").Distinct().OrderBy(x=>x).ToArray();
         if(!drivesShown.SequenceEqual(letters)){
             drivesShown=letters;
@@ -1702,8 +1729,12 @@ partial class Search {
         string unavailable=String.Join("  ",drives.Where(x=>Convert.ToString(x[3]).Contains("卷不可用")).Select(x=>x[0].ToString()));
         if(drives.Any(x=>Convert.ToString(x[3])=="正在核查缓存"))
             info="正在核查 "+rebuilding+"，结果尚不完整";
-        if(unavailable.Length>0)info+="    "+unavailable+" 不可用，按 F5 重试";
-        if(drives.Any(x=>Convert.ToString(x[3]).Contains("监听不可用")))info+="    监听中断，等待重试";
+        if(unavailable.Length>0){
+            info+="    "+unavailable+" 不可用，按 F5 重试";
+        }
+        if(drives.Any(x=>Convert.ToString(x[3]).Contains("监听不可用"))){
+            info+="    监听中断，等待重试";
+        }
         else if(drives.Any(x=>Convert.ToString(x[3]).Contains("按 F5 重新索引")))info+="    目录扫描 · 按 F5 重新索引";
         else if(drives.Any(x=>Convert.ToString(x[3]).Contains("实时监听")))info+="    实时监听";
 #if PORTABLE
@@ -1731,7 +1762,7 @@ partial class Search {
                 Thread.CurrentThread.Priority=ThreadPriority.AboveNormal;
             }catch(Exception ex){
                 if(!(ex is System.Security.SecurityException || ex is System.Threading.ThreadStateException))throw;
-                Trace.TraceWarning("使用默认窗口调度："+ex.Message);return;
+                LocalDiagnostics.Error(DiagnosticEvent.PriorityFallback,ex);return;
             }
         }else inputPriority.Stop();
         inputPriority.Start();
@@ -1903,6 +1934,8 @@ partial class Search {
                     ShowTotal(live);
                     if(!live && matchedCount>=100000)RecheckAccess();
                     statusTime=inputTimer.Elapsed.TotalMilliseconds;
+                    if(statusTime>=1500)LocalDiagnostics.Error(DiagnosticEvent.SlowSearch,null,live?1:0,
+                        (long)statusTime,(long)gateTime,(long)countTime,(long)orderTime);
                     Text("Message",rebuilding.Length==0?"没有匹配项，可在「选项 → 索引状态与修复」检查文件":"当前结果尚不完整，正在等待 "+rebuilding);
                     grid.CanUserSortColumns=true;
                     Get<TextBlock>("Status").ToolTip=String.Format("首批 {0:0.0} ms，本次核验 {1:N0} 项",firstBatch,checkedFiles);
@@ -1921,6 +1954,7 @@ partial class Search {
                 Text("Status","请修改查询条件");
                 return;
             }
+            LocalDiagnostics.Error(DiagnosticEvent.Query,ex);
             connected=false;Text("IndexStatus","按 F5 重试");
             Show("Empty",grid.Items.Count==0);
             Text("Message",ex.Message);
@@ -1933,7 +1967,7 @@ partial class Search {
     }
     [STAThread] public static int Main(string[] args){
         // 搜索窗口以静态文本为主，使用软件渲染省去常驻的图形设备资源。
-        if(!args.Contains("--default-rendering"))RenderOptions.ProcessRenderMode=RenderMode.SoftwareOnly;
+        bool software=!args.Contains("--default-rendering");
 #if !PORTABLE || ISOLATED_TEST
         bool cold=args.Contains("--cold");
         bool firstOnly=cold||args.Contains("--first");
@@ -1941,10 +1975,19 @@ partial class Search {
 #endif
 #if !PORTABLE
         if(!args.Contains("--test") && !benchmark){
-            try{return SearchInstance.Run(OpenWindow);}
-            catch(Exception e){Dialogs.Info(e.Message,"ZZ Search");return 1;}
+            try{return SearchInstance.Run(delegate{
+                if(software)RenderOptions.ProcessRenderMode=RenderMode.SoftwareOnly;
+                return OpenWindow();
+            },kind:DiagnosticEvent.Window);}
+            catch(Exception e){
+                LocalDiagnostics.StartupFailure(DiagnosticEvent.Window,e);
+                Dialogs.Info(e.Message,"ZZ Search");
+                return 1;
+            }
         }
-#else
+#endif
+        if(software)RenderOptions.ProcessRenderMode=RenderMode.SoftwareOnly;
+#if PORTABLE
         if((args.Contains("--space") || args.Contains("--space-local")) && !args.Contains("--self-test"))return OpenSpaceWindow();
         if(!Service.UsingService && !args.Contains("--space-check"))
             startupVolumes=Request<object[][]>(0,"progress");
@@ -1952,6 +1995,9 @@ partial class Search {
 #endif
         var app=new Application();
         var ui=new Search();
+#if ISOLATED_TEST
+        if(args.Contains("--with-diagnostics"))LocalDiagnostics.WindowReady(ui.Activity);
+#endif
 #if !PORTABLE || ISOLATED_TEST
         if(args.Contains("--preview-check"))return ui.CheckPreview(app);
         if(args.Contains("--space-check"))return new SpaceWindow(ui).Check(app);
@@ -2524,6 +2570,10 @@ partial class Search {
 #endif
     }
     static int OpenWindow(){
+#if !PORTABLE
+        LocalDiagnostics.Record(DiagnosticEvent.Service);
+#endif
+        LocalDiagnostics.Record(DiagnosticEvent.OpeningWindow);
         var app=new Application();
         var ui=new Search();
         ui.settingsKey=Service.Preferences;

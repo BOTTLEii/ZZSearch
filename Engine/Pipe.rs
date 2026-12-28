@@ -687,6 +687,32 @@ fn stream(pipe: &File, index: &Index, query: &Query, cursor: u64) -> io::Result<
     Ok(0u64.to_le_bytes().to_vec())
 }
 
+// 旧客户端对所有非零状态都按原有错误正文处理。分类只使用固定编号。
+fn reply_error(error: &io::Error) -> u8 {
+    match error.kind() {
+        io::ErrorKind::InvalidData => 2,
+        io::ErrorKind::PermissionDenied => 3,
+        io::ErrorKind::NotFound => 4,
+        io::ErrorKind::TimedOut => 5,
+        io::ErrorKind::InvalidInput => 6,
+        _ => match error.to_string().as_str() {
+            "结果已过期，请刷新" | "搜索已变更，请刷新" => 7,
+            "属性仍在补齐，请稍后排序" => 8,
+            "该磁盘未在索引范围内" | "磁盘已经更换，请按 F5 刷新" => 9,
+            "此卷刚刚重建，请稍后重试" => 10,
+            _ => 1,
+        },
+    }
+}
+
+#[test]
+fn stable_reply_categories() {
+    assert_eq!(reply_error(&invalid()), 2);
+    assert_eq!(reply_error(&io::Error::from_raw_os_error(5)), 3);
+    assert_eq!(reply_error(&io::Error::other("结果已过期，请刷新")), 7);
+    assert_eq!(reply_error(&io::Error::other("unclassified")), 1);
+}
+
 fn answer(
     pipe: &File,
     store: &mut cache::Store,
@@ -785,6 +811,44 @@ pub extern "system" fn zz_search_index(high: u64, low: u64, scan: i32) -> i32 {
         Ok(()) => 0,
         Err(e) => e.raw_os_error().unwrap_or(13),
     }
+}
+
+// 仅在随窗口加载的独立 DLL 中安装钩子。panic 消息、构建目录和任意文件名都不跨过接口。
+#[cfg(feature = "in-process")]
+#[no_mangle]
+pub extern "system" fn zz_search_index_report(
+    high: u64,
+    low: u64,
+    scan: i32,
+    report: extern "system" fn(i32, i32, i32),
+) -> i32 {
+    std::panic::set_hook(Box::new(move |info| {
+        let (mut source, mut line, mut column) = (0, 0, 0);
+        if let Some(place) = info.location() {
+            const SOURCES: &[&str] = &[
+                "Engine.rs",
+                "Pipe.rs",
+                "Cache.rs",
+                "Snapshot.rs",
+                "View.rs",
+                "Query.rs",
+                "Catalog.rs",
+                "Watch.rs",
+                "Space.rs",
+                "Scope.rs",
+                "Smart.rs",
+            ];
+            let file = place.file().rsplit(['/', '\\']).next().unwrap_or_default();
+            source = SOURCES
+                .iter()
+                .position(|&name| name == file)
+                .map_or(0, |i| i as i32 + 1);
+            line = place.line() as i32;
+            column = place.column() as i32;
+        }
+        report(source, line, column);
+    }));
+    zz_search_index(high, low, scan)
 }
 
 // 免安装版只接受启动它的窗口进程，窗口意外退出时也结束本次索引。
@@ -889,7 +953,7 @@ fn run(pipe: File, backend: Backend, stop: impl Fn() -> bool) -> io::Result<()> 
             if matches!(backend, Backend::Portable { .. }) && request == [13] {
                 let mut reply = b"\0true".to_vec();
                 if let Some(Err(e)) = store.as_mut().map(cache::Store::finish_portable) {
-                    reply = vec![1];
+                    reply = vec![reply_error(&e)];
                     reply.extend_from_slice(format!("保存临时极速索引失败 {e}").as_bytes());
                 }
                 send_frame(&pipe, &reply)?;
@@ -928,7 +992,7 @@ fn run(pipe: File, backend: Backend, stop: impl Fn() -> bool) -> io::Result<()> 
             match result {
                 Ok(data) => reply.extend_from_slice(&data),
                 Err(e) => {
-                    reply[0] = 1;
+                    reply[0] = reply_error(&e);
                     reply.extend_from_slice(e.to_string().as_bytes())
                 }
             }

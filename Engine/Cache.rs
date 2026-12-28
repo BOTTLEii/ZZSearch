@@ -1010,6 +1010,9 @@ impl Store {
         for (drive, _, _, info) in &mut rows {
             let letter = drive.as_bytes()[0] as char;
             if let Some(watch) = self.watchers.get(&letter) {
+                if !watch.watches_permissions() {
+                    info.insert_str(0, "权限监听降级，查询时重新核验，");
+                }
                 let (count, reason) = watch.rechecks;
                 if count != 0 {
                     info.insert_str(0, &format!("权限整卷复核 {count} 次（最近因{reason}），"));

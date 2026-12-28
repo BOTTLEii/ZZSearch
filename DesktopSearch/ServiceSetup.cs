@@ -160,6 +160,8 @@ static partial class Service {
             WorkingDirectory=Environment.SystemDirectory,UseShellExecute=true,Verb="runas"
         })){
             process.WaitForExit();
+            if(process.ExitCode!=0 && process.ExitCode!=2)
+                LocalDiagnostics.Error(DiagnosticEvent.ManagementExit,null,0,process.ExitCode);
             return process.ExitCode==0;
         }
     }

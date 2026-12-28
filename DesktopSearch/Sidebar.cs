@@ -84,8 +84,12 @@ partial class Search {
     }
     async Task DetectLocations(){
         verifiedFolder=null;
-        try{detected=await Task.Run(()=>Locations.Detect());}
+        try{
+            detected=await Task.Run(()=>Locations.Detect());
+            if(detected.Incomplete.Count>0)LocalDiagnostics.Error(DiagnosticEvent.LocationsPartial,null,0,detected.Incomplete.Count);
+        }
         catch(Exception ex){
+            LocalDiagnostics.Error(DiagnosticEvent.Locations,ex);
             detected=new Locations();
             detected.Incomplete.UnionWith(Locations.Apps);
             Text("Selected","无法识别软件目录，"+ex.Message);

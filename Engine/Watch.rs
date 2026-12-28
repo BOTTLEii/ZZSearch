@@ -488,6 +488,9 @@ fn expand_notifications(root: &Path, changes: &mut Changes, permissions: &mut Ch
 }
 
 impl Watch {
+    pub(super) fn watches_permissions(&self) -> bool {
+        self.security.is_some()
+    }
     pub(super) fn new(root: &Path) -> io::Result<Self> {
         let files = Subscription::new(
             root,

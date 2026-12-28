@@ -18,6 +18,7 @@ partial class Search {
     SpaceWindow spaceWindow;
 #if PORTABLE
     static int OpenSpaceWindow(){
+        LocalDiagnostics.Record(DiagnosticEvent.OpeningWindow);
         var app=new Application{ShutdownMode=ShutdownMode.OnMainWindowClose};
         var owner=new Search();
         owner.settingsKey=Service.Preferences;
@@ -25,7 +26,7 @@ partial class Search {
         var space=new SpaceWindow(owner);
         app.MainWindow=space.Window;
         space.Window.WindowStartupLocation=WindowStartupLocation.CenterScreen;
-        space.Window.Loaded+=delegate{space.Start(null,"");};
+        space.Window.Loaded+=delegate{LocalDiagnostics.WindowReady(()=>128);space.Start(null,"");};
         SearchInstance.Activate=delegate{
             if(space.Window.WindowState==WindowState.Minimized)SystemCommands.RestoreWindow(space.Window);
             space.Window.Activate();
@@ -45,7 +46,11 @@ partial class Search {
                     choices.Items.Add(Entry(path,delegate{OpenSpace(path);}));
                 }
                 choices.IsOpen=true;
-            }catch(Exception e){Dialogs.Info(e.Message,"请选择一个目录",win);}
+            }catch(Exception e){
+                if(!(e is IOException && e.Message.StartsWith("查询条件",StringComparison.Ordinal)))
+                    LocalDiagnostics.Error(DiagnosticEvent.SpaceLaunch,e,1);
+                Dialogs.Info(e.Message,"请选择一个目录",win);
+            }
         };
         var entry=Entry("分析目录空间",delegate{
             var hit=Current;
@@ -125,7 +130,7 @@ partial class Search {
                 try{
                     using(var key=Microsoft.Win32.Registry.CurrentUser.OpenSubKey(owner.settingsKey))
                         if(key!=null)ReadWindowSize(key,Window,"SpaceWindow");
-                }catch(Exception e){Trace.TraceWarning("无法读取空间分析窗口尺寸："+e.Message);}
+                }catch(Exception e){LocalDiagnostics.Error(DiagnosticEvent.Settings,e,5);}
             }
             Window.SourceInitialized+=delegate{
                 var target=Window.Owner??Window;
@@ -218,7 +223,7 @@ partial class Search {
                 try{
                     Process.Start(typeof(Search).Assembly.Location,"--space-local");
                     Window.Close();
-                }catch(Exception e){Text("Status",e.Message);}
+                }catch(Exception e){LocalDiagnostics.Error(DiagnosticEvent.SpaceLaunch,e);Text("Status",e.Message);}
             };
 #endif
             Select(null);
@@ -300,7 +305,7 @@ partial class Search {
                     return;
                 }
                 Process.Start(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows),"explorer.exe"),"/select,\""+selected.Full+"\"");
-            }catch(Exception e){Dialogs.Info(e.Message,"文件操作失败",Window);}
+            }catch(Exception e){FileActions.Report(action,e);Dialogs.Info(e.Message,"文件操作失败",Window);}
         }
         void Travel(int step){
             int next=position+step;
@@ -345,6 +350,7 @@ partial class Search {
             try{
                 var volumes=await Request<object[][]>(0,"progress");
                 if(id!=version)return;
+                if(Window.Owner==null)LocalDiagnostics.Volumes(volumes);
                 var letters=volumes.Select(x=>Convert.ToString(x[0])).ToArray();
                 updating=true;drives.ItemsSource=letters;updating=false;
                 if(letters.Length==0)throw new IOException("没有可用的索引卷");
@@ -352,12 +358,12 @@ partial class Search {
                 if(drive==null && owner.Current!=null && owner.Current.Full!=null)
                     drive=letters.FirstOrDefault(x=>owner.Current.Full.StartsWith(x,StringComparison.OrdinalIgnoreCase));
                 Go(folder??(drive??letters[0])+"\\",false);
-            }catch(Exception e){if(id==version)Text("Info",e.Message);}
+            }catch(Exception e){if(id==version){LocalDiagnostics.Error(DiagnosticEvent.SpaceConnect,e);Text("Info",e.Message);}}
         }
         string Args(int id,string value,string session=null){return (session??token)+"\n"+id+"\n"+value;}
         async Task ReleaseSession(int id,string session){
             try{await Request<int[]>(5,Args(id,"page-progress\n",session));}
-            catch(Exception e){Console.Error.WriteLine("释放空间分析会话失败 "+e.Message);}
+            catch(Exception e){LocalDiagnostics.Error(DiagnosticEvent.SpaceRelease,e);}
         }
         async void Release(){
             int id=version;
@@ -373,7 +379,10 @@ partial class Search {
                 bool changed=await Request<bool>(11,Args(id,""));
                 if(changed && !loading && id==version && address.Text==path && filter.Text.Trim()==applied)Go(path,false,true);
             }catch(Exception e){
-                if(id==version){timer.Stop();Text("Status","自动更新暂停，按 F5 刷新。"+e.Message);}
+                if(id==version){
+                    LocalDiagnostics.Error(DiagnosticEvent.SpacePoll,e);
+                    timer.Stop();Text("Status","自动更新暂停，按 F5 刷新。"+e.Message);
+                }
             }finally{polling=false;}
         }
         static string Payload(string location,string query,string[] excluded,bool allocated,bool refresh){
@@ -411,6 +420,7 @@ partial class Search {
                 if(version==id)Text("Capacity",summary);
             }catch(Exception e){
                 if(version==id){
+                    LocalDiagnostics.Error(DiagnosticEvent.SpaceCapacity,e);
                     Text("Capacity","无法读取磁盘容量");
                     Find<TextBlock>("Capacity").ToolTip=e.Message;
                 }
@@ -434,7 +444,11 @@ partial class Search {
                 var data=await NextBatch(id,arg,detailToken);
                 if(id!=version || (!automatic && !expanding))break;
                 arg="";
-                if((string)data[0]=="done")return SpaceItem.Read(folder,(IList)data[5],total);
+                if((string)data[0]=="done"){
+                    int skipped=Convert.ToInt32(data[3]);
+                    if(skipped>0)LocalDiagnostics.Error(DiagnosticEvent.SpaceSkipped,null,1,skipped);
+                    return SpaceItem.Read(folder,(IList)data[5],total);
+                }
                 if((string)data[0]=="index")await Task.Delay(75);
             }
             return null;
@@ -458,7 +472,7 @@ partial class Search {
                                 status="子项按目录单独统计，硬链接、筛选或文件变动可能造成合计差异。";
                         }
                     }
-                }catch(Exception e){status="展开目录失败，"+e.Message;}
+                }catch(Exception e){if(id==version && expanding)LocalDiagnostics.Error(DiagnosticEvent.SpaceExpand,e);status="展开目录失败，"+e.Message;}
                 if(id==version){
                     Text("Status",expanding?status:"已停止展开");
                     expanding=false;SetBusy(false);
@@ -478,7 +492,7 @@ partial class Search {
                     if(detail.Bytes>0)details.Add(detail);
                 }
             }catch(Exception e){
-                Trace.TraceWarning("更新展开目录失败："+e.Message);
+                if(id==version)LocalDiagnostics.Error(DiagnosticEvent.SpaceExpand,e,1);
             }
             await ReleaseSession(id,detailToken);
             return details;
@@ -524,7 +538,9 @@ partial class Search {
                         List<SpaceItem> details=null;
                         if(automatic && map.ExpandedPaths.Any())details=await RefreshDetails(result,id);
                         if(id!=version)return;
-                        Present(result,Convert.ToInt32(data[3]),Convert.ToInt32(data[4]),details);
+                        int skipped=Convert.ToInt32(data[3]);
+                        if(phase=="done" && skipped>0)LocalDiagnostics.Error(DiagnosticEvent.SpaceSkipped,null,0,skipped);
+                        Present(result,skipped,Convert.ToInt32(data[4]),details);
                     }
                     if(phase=="done"){
                         snapshots.RemoveAll(x=>x.Key==key);
@@ -541,6 +557,7 @@ partial class Search {
                 }
             }catch(Exception e){
                 if(id==version){
+                    LocalDiagnostics.Error(DiagnosticEvent.Space,e);
                     snapshots.RemoveAll(x=>x.Key==key);
                     string message=e.Message;
                     if(message.Contains("卷记录无效"))message="请确认索引服务已升级到支持空间分析的版本，并检查目录路径。";

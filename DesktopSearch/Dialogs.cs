@@ -15,7 +15,7 @@ static class Dialogs {
             try{
                 using(var key=Microsoft.Win32.Registry.CurrentUser.OpenSubKey(Service.Preferences))
                     dark=key!=null && Equals(key.GetValue("DarkMode"),1);
-            }catch(Exception e){System.Diagnostics.Trace.TraceWarning("无法读取窗口主题："+e.Message);}
+            }catch(Exception e){LocalDiagnostics.Error(DiagnosticEvent.Settings,e,7);}
             Service.ApplyPalette(theme,dark);
         }
         dialog.Resources.MergedDictionaries.Add(theme.Resources);
@@ -50,7 +50,7 @@ static class Dialogs {
             dialog.Loaded+=delegate{ok.Focus();};
             dialog.ShowDialog();
         }catch(Exception error){
-            System.Diagnostics.Trace.TraceWarning("提示窗口不可用："+error.Message);
+            LocalDiagnostics.Error(DiagnosticEvent.Dialog,error);
             MessageBox.Show(message,title);
         }
     }
