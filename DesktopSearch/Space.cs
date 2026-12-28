@@ -113,6 +113,7 @@ partial class Search {
                 Window=(Window)XamlReader.Load(stream);
             KeyboardFocusBorder.Track(Window);
             Window.Resources.MergedDictionaries.Add(owner.win.Resources);
+            Service.TrackTitleBar(Window);
             Window.Icon=owner.win.Icon;
             address=Find<TextBox>("Address");filter=Find<TextBox>("Filter");
             Service.EditMenu(Window,address);

@@ -389,14 +389,36 @@ partial class Search {
                 panel.Measure(size);panel.Arrange(rect);panel.UpdateLayout();
                 if((ScrollViewer.GetVerticalScrollBarVisibility(list)==ScrollBarVisibility.Visible)!=(size.Height==420))
                     throw new Exception("长列表应保留滚动条，短列表应恢复完整宽度 "+size);
-                var image=new RenderTargetBitmap((int)size.Width,(int)size.Height,96,96,PixelFormats.Pbgra32);
-                image.Render(panel);
+                Directory.CreateDirectory("target");
+                Func<string,RenderTargetBitmap> render=name=>{
+                    var image=new RenderTargetBitmap((int)size.Width,(int)size.Height,96,96,PixelFormats.Pbgra32);
+                    image.Render(panel);
+                    var png=new PngBitmapEncoder();
+                    png.Frames.Add(BitmapFrame.Create(image));
+                    using(var output=File.Create("target/Space-"+name+".png"))png.Save(output);
+                    return image;
+                };
+                var light=render(size.Width.ToString());
                 if(map.At(new Point(15,10))!=root.Children[0] || map.At(new Point(20,50))!=root.Children[0].Children[0])
                     throw new Exception("图块命中失败");
-                var png=new PngBitmapEncoder();
-                png.Frames.Add(BitmapFrame.Create(image));
-                Directory.CreateDirectory("target");
-                using(var output=File.Create("target/Space-"+size.Width+".png"))png.Save(output);
+                if(size.Width==1100){
+                    // 在视频图块左侧的空白处取色，确认已绘制的底图跟随切换并保留选区。
+                    Select(root.Children[1]);
+                    owner.ToggleTheme();
+                    panel.UpdateLayout();
+                    var dark=render("dark");
+                    var p=map.TranslatePoint(new Point(12,40),panel);
+                    var point=new Int32Rect((int)p.X,(int)p.Y,1,1);
+                    var before=new byte[4];var after=new byte[4];
+                    light.CopyPixels(point,before,4,0);
+                    dark.CopyPixels(point,after,4,0);
+                    if(after[3]!=255 || after[0]>=before[0] || Window.Background!=owner.win.Background ||
+                        list.SelectedItem!=root.Children[1] || map.At(new Point(20,50))!=root.Children[0].Children[0])
+                        throw new Exception("深色图块或选区错误");
+                    owner.ToggleTheme();
+                    Select(null);
+                    log.WriteLine("theme=ok");
+                }
                 log.WriteLine("layout "+size);
             }
             Select(root.Children[1]);

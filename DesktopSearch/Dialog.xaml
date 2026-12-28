@@ -3,13 +3,13 @@
  Foreground="{DynamicResource Ink}" FontFamily="{DynamicResource BodyFont}" FontSize="{DynamicResource BodySize}" UseLayoutRounding="True"
  WindowStartupLocation="CenterScreen" TextOptions.TextFormattingMode="Display">
  <Grid>
-  <Border Margin="4,4,0,0" Background="{DynamicResource Ink}"/>
-  <Border Margin="0,0,4,4" Background="{DynamicResource Surface}" BorderBrush="{DynamicResource Ink}" BorderThickness="3">
+  <Border Margin="4,4,0,0" Background="{DynamicResource Shadow}"/>
+  <Border Margin="0,0,4,4" Background="{DynamicResource Surface}" BorderBrush="{DynamicResource Rule}" BorderThickness="3">
    <DockPanel>
-    <Border Name="Caption" DockPanel.Dock="Top" Background="{DynamicResource Band}" BorderBrush="{DynamicResource Ink}" BorderThickness="0,0,0,2">
+    <Border Name="Caption" DockPanel.Dock="Top" Background="{DynamicResource Band}" BorderBrush="{DynamicResource Rule}" BorderThickness="0,0,0,2">
      <DockPanel Margin="14,6,6,6">
       <Button DockPanel.Dock="Right" Name="CloseDialog" Content="&#xE711;" FontFamily="Segoe MDL2 Assets" BorderThickness="0" Padding="8" AutomationProperties.Name="关闭"/>
-      <TextBlock Text="{Binding Title,RelativeSource={RelativeSource AncestorType={x:Type Window}}}" FontSize="16" VerticalAlignment="Center" FontWeight="Bold" TextTrimming="CharacterEllipsis"/>
+      <TextBlock Text="{Binding Title,RelativeSource={RelativeSource AncestorType={x:Type Window}}}" Foreground="{DynamicResource BandInk}" FontSize="16" VerticalAlignment="Center" FontWeight="Bold" TextTrimming="CharacterEllipsis"/>
      </DockPanel>
     </Border>
     <StackPanel Orientation="Horizontal" DockPanel.Dock="Bottom" HorizontalAlignment="Right" Margin="18,0,21,20">
@@ -20,7 +20,7 @@
      <TextBox Name="Message" IsReadOnly="True" IsReadOnlyCaretVisible="False" BorderThickness="0" Padding="0" MaxHeight="280" VerticalScrollBarVisibility="Auto"
               TextWrapping="Wrap" Background="Transparent" IsTabStop="False"/>
      <TextBox Name="Input" Visibility="Collapsed" Margin="0,12,0,0" Padding="7,6" MaxLength="255" AutomationProperties.Name="新名称"/>
-     <TextBlock Name="Error" Visibility="Collapsed" TextWrapping="Wrap" Margin="0,8,0,0" Foreground="{DynamicResource Red}"/>
+     <TextBlock Name="Error" Visibility="Collapsed" TextWrapping="Wrap" Margin="0,8,0,0" Foreground="{DynamicResource FocusRing}"/>
      <ProgressBar Name="Progress" Visibility="Collapsed" Height="12" Margin="0,14,0,0" IsIndeterminate="True"/>
     </StackPanel>
    </DockPanel>

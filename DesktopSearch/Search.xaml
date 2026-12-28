@@ -22,24 +22,64 @@
      <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value=".49"/></Trigger>
     </ControlTemplate.Triggers>
   </ControlTemplate>
-  <SolidColorBrush x:Key="CanvasBrush" Color="#FAFAF5"/>
-  <SolidColorBrush x:Key="Surface" Color="#FAFAF5"/>
-  <SolidColorBrush x:Key="Band" Color="#F1C40F"/>
-  <SolidColorBrush x:Key="Ink" Color="#1A1A2E"/>
-  <SolidColorBrush x:Key="Muted" Color="#30304A"/>
-  <SolidColorBrush x:Key="Rule" Color="#1A1A2E"/>
-  <SolidColorBrush x:Key="Hairline" Color="#D2D4D8"/>
-  <SolidColorBrush x:Key="Edge" Color="#1A1A2E"/>
-  <SolidColorBrush x:Key="Accent" Color="#1A1A2E"/>
-  <SolidColorBrush x:Key="Signal" Color="#1A1A2E"/>
-  <SolidColorBrush x:Key="FocusRing" Color="#E63946"/>
-  <SolidColorBrush x:Key="Red" Color="#E63946"/>
-  <SolidColorBrush x:Key="Hover" Color="#FFE77A"/>
-  <SolidColorBrush x:Key="Pressed" Color="#4EA8DE"/>
-  <SolidColorBrush x:Key="Selection" Color="#4EA8DE"/>
-  <SolidColorBrush x:Key="Match" Color="#F1C40F"/>
-  <SolidColorBrush x:Key="MatchInk" Color="#1A1A2E"/>
-  <SolidColorBrush x:Key="OnAccent" Color="#FFFFFF"/>
+  <ResourceDictionary x:Key="LightPalette">
+   <sys:Boolean x:Key="IsDark">False</sys:Boolean>
+   <sys:String x:Key="ThemeAction">切换到深色模式</sys:String>
+   <sys:String x:Key="ThemeIcon">&#xE708;</sys:String>
+   <SolidColorBrush x:Key="CanvasBrush" Color="#FAFAF5"/>
+   <SolidColorBrush x:Key="Surface" Color="#FAFAF5"/>
+   <SolidColorBrush x:Key="Band" Color="#F1C40F"/>
+   <SolidColorBrush x:Key="BandInk" Color="#30304A"/>
+   <SolidColorBrush x:Key="Ink" Color="#1A1A2E"/>
+   <SolidColorBrush x:Key="Muted" Color="#30304A"/>
+   <SolidColorBrush x:Key="Rule" Color="#1A1A2E"/>
+   <SolidColorBrush x:Key="Hairline" Color="#D2D4D8"/>
+   <SolidColorBrush x:Key="Edge" Color="#1A1A2E"/>
+   <SolidColorBrush x:Key="Shadow" Color="#1A1A2E"/>
+   <SolidColorBrush x:Key="Accent" Color="#1A1A2E"/>
+   <SolidColorBrush x:Key="Signal" Color="#1A1A2E"/>
+   <SolidColorBrush x:Key="FocusRing" Color="#E63946"/>
+   <SolidColorBrush x:Key="Red" Color="#E63946"/>
+   <SolidColorBrush x:Key="RedHover" Color="#FF4D5A"/>
+   <SolidColorBrush x:Key="Hover" Color="#FFE77A"/>
+   <SolidColorBrush x:Key="Pressed" Color="#4EA8DE"/>
+   <SolidColorBrush x:Key="Selection" Color="#4EA8DE"/>
+   <SolidColorBrush x:Key="Highlight" Color="#4EA8DE"/>
+   <SolidColorBrush x:Key="Match" Color="#F1C40F"/>
+   <SolidColorBrush x:Key="MatchInk" Color="#1A1A2E"/>
+   <SolidColorBrush x:Key="OnAccent" Color="#FFFFFF"/>
+   <SolidColorBrush x:Key="Disabled" Color="#71717C"/>
+   <SolidColorBrush x:Key="Splitter" Color="#808080"/>
+  </ResourceDictionary>
+  <ResourceDictionary x:Key="DarkPalette">
+   <sys:Boolean x:Key="IsDark">True</sys:Boolean>
+   <sys:String x:Key="ThemeAction">切换到浅色模式</sys:String>
+   <sys:String x:Key="ThemeIcon">&#xE706;</sys:String>
+   <SolidColorBrush x:Key="CanvasBrush" Color="#131623"/>
+   <SolidColorBrush x:Key="Surface" Color="#1C2131"/>
+   <SolidColorBrush x:Key="Band" Color="#2B3247"/>
+   <SolidColorBrush x:Key="BandInk" Color="#FFDA78"/>
+   <SolidColorBrush x:Key="Ink" Color="#F1F4FC"/>
+   <SolidColorBrush x:Key="Muted" Color="#C2CDE2"/>
+   <SolidColorBrush x:Key="Rule" Color="#505D78"/>
+   <SolidColorBrush x:Key="Hairline" Color="#333D53"/>
+   <SolidColorBrush x:Key="Edge" Color="#7486A5"/>
+   <SolidColorBrush x:Key="Shadow" Color="#070A13"/>
+   <SolidColorBrush x:Key="Accent" Color="#92D7FF"/>
+   <SolidColorBrush x:Key="Signal" Color="#74C9FF"/>
+   <SolidColorBrush x:Key="FocusRing" Color="#FF8894"/>
+   <SolidColorBrush x:Key="Red" Color="#CD304A"/>
+   <SolidColorBrush x:Key="RedHover" Color="#D73751"/>
+   <SolidColorBrush x:Key="Hover" Color="#303F59"/>
+   <SolidColorBrush x:Key="Pressed" Color="#1A486F"/>
+   <SolidColorBrush x:Key="Selection" Color="#174D79"/>
+   <SolidColorBrush x:Key="Highlight" Color="#62BEFF"/>
+   <SolidColorBrush x:Key="Match" Color="#FFD25F"/>
+   <SolidColorBrush x:Key="MatchInk" Color="#191B2B"/>
+   <SolidColorBrush x:Key="OnAccent" Color="#FFFFFF"/>
+   <SolidColorBrush x:Key="Disabled" Color="#8996AE"/>
+   <SolidColorBrush x:Key="Splitter" Color="#74C9FF"/>
+  </ResourceDictionary>
   <FontFamily x:Key="BodyFont">Inter, Arial, Microsoft YaHei UI</FontFamily>
   <sys:Double x:Key="BodySize">14</sys:Double>
   <sys:Double x:Key="LineHeight">34</sys:Double>
@@ -50,10 +90,10 @@
   <Thickness x:Key="LocationEdge">3</Thickness>
   <ControlTemplate x:Key="CelButton" TargetType="Button">
    <Grid Background="Transparent" x:Name="Root" Tag="{DynamicResource {x:Static SystemParameters.ClientAreaAnimationKey}}">
-    <Border x:Name="Shadow" Background="{DynamicResource Ink}">
+    <Border x:Name="Shadow" Background="{DynamicResource Shadow}">
      <Border.RenderTransform><TranslateTransform X="4" Y="4"/></Border.RenderTransform>
     </Border>
-    <Border x:Name="Face" BorderBrush="{DynamicResource Ink}" BorderThickness="{TemplateBinding BorderThickness}"
+    <Border x:Name="Face" BorderBrush="{DynamicResource Rule}" BorderThickness="{TemplateBinding BorderThickness}"
             Background="{TemplateBinding Background}" RenderTransformOrigin="0.5,0.5">
      <Border.RenderTransform><TransformGroup><ScaleTransform/><TranslateTransform/></TransformGroup></Border.RenderTransform>
      <Grid ClipToBounds="True">
@@ -65,18 +105,6 @@
     </Border>
    </Grid>
    <ControlTemplate.Triggers>
-    <Trigger Property="IsMouseOver" Value="True">
-     <Setter TargetName="Face" Property="Background" Value="{DynamicResource Hover}"/>
-     <Setter Property="Foreground" Value="{DynamicResource Ink}"/>
-    </Trigger>
-    <MultiTrigger>
-     <MultiTrigger.Conditions>
-      <Condition Property="IsMouseOver" Value="True"/>
-      <Condition Property="Background" Value="{StaticResource Red}"/>
-     </MultiTrigger.Conditions>
-     <Setter TargetName="Face" Property="Background" Value="#FF4D5A"/>
-     <Setter Property="Foreground" Value="{DynamicResource OnAccent}"/>
-    </MultiTrigger>
     <MultiDataTrigger>
      <MultiDataTrigger.Conditions>
       <Condition Binding="{Binding Tag, ElementName=Root}"><Condition.Value><sys:Boolean>True</sys:Boolean></Condition.Value></Condition>
@@ -186,7 +214,7 @@
    <Setter Property="Background" Value="{DynamicResource Surface}"/>
    <Setter Property="BorderBrush" Value="{DynamicResource Edge}"/>
    <Setter Property="CaretBrush" Value="{DynamicResource Ink}"/>
-   <Setter Property="SelectionBrush" Value="{StaticResource Selection}"/>
+   <Setter Property="SelectionBrush" Value="{DynamicResource Highlight}"/>
    <Setter Property="BorderThickness" Value="2"/>
    <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="TextBox">
     <Border Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}">
@@ -196,16 +224,16 @@
    <Style.Triggers><Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.55"/></Trigger></Style.Triggers>
   </Style>
   <Style TargetType="ToolTip">
-   <Setter Property="Foreground" Value="{StaticResource Ink}"/>
+   <Setter Property="Foreground" Value="{DynamicResource Ink}"/>
    <Setter Property="FontFamily" Value="{StaticResource BodyFont}"/>
    <Setter Property="FontSize" Value="13"/>
    <Setter Property="HasDropShadow" Value="False"/>
    <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ToolTip">
     <Grid MaxWidth="460">
-     <Border Background="{StaticResource Ink}" Margin="3,3,0,0"/>
-     <Border Background="{StaticResource Surface}" BorderBrush="{StaticResource Ink}" BorderThickness="2" Margin="0,0,3,3">
+     <Border Background="{DynamicResource Shadow}" Margin="3,3,0,0"/>
+     <Border Background="{DynamicResource Surface}" BorderBrush="{DynamicResource Rule}" BorderThickness="2" Margin="0,0,3,3">
       <DockPanel>
-       <Border Background="{StaticResource Band}" Width="5"/>
+       <Border Background="{DynamicResource Match}" Width="5"/>
        <TextBlock Margin="9,6" Text="{TemplateBinding Content}" TextWrapping="Wrap"/>
       </DockPanel>
      </Border>
@@ -214,13 +242,13 @@
   </Style>
   <Style TargetType="CheckBox">
    <Setter Property="FocusVisualStyle" Value="{StaticResource KeyboardFocus}"/>
-   <Setter Property="Foreground" Value="{StaticResource Ink}"/>
+   <Setter Property="Foreground" Value="{DynamicResource Ink}"/>
    <Setter Property="Cursor" Value="Hand"/>
    <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="CheckBox">
     <DockPanel Background="Transparent">
-     <Border Name="Box" Width="15" Height="15" Margin="0,0,6,0" Background="{StaticResource Surface}" BorderBrush="{StaticResource Ink}" BorderThickness="2">
+     <Border Name="Box" Width="15" Height="15" Margin="0,0,6,0" Background="{DynamicResource Surface}" BorderBrush="{DynamicResource Signal}" BorderThickness="2">
       <Viewbox UseLayoutRounding="False">
-       <Path Name="Mark" Width="12" Height="12" Data="M1.5,6 L4.5,9 10.5,3" Stroke="{StaticResource Ink}" StrokeThickness="2"
+       <Path Name="Mark" Width="12" Height="12" Data="M1.5,6 L4.5,9 10.5,3" Stroke="{DynamicResource Ink}" StrokeThickness="2"
              StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" Visibility="Hidden"/>
       </Viewbox>
      </Border>
@@ -228,24 +256,24 @@
     </DockPanel>
     <ControlTemplate.Triggers>
      <Trigger Property="IsChecked" Value="True">
-      <Setter TargetName="Box" Property="Background" Value="{StaticResource Selection}"/>
+      <Setter TargetName="Box" Property="Background" Value="{DynamicResource Selection}"/>
       <Setter TargetName="Mark" Property="Visibility" Value="Visible"/>
      </Trigger>
-     <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Box" Property="Background" Value="{StaticResource Hover}"/></Trigger>
+     <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Box" Property="Background" Value="{DynamicResource Hover}"/></Trigger>
      <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value=".5"/></Trigger>
     </ControlTemplate.Triggers>
    </ControlTemplate></Setter.Value></Setter>
   </Style>
   <Style TargetType="ProgressBar">
-   <Setter Property="Foreground" Value="{StaticResource Selection}"/>
-   <Setter Property="Background" Value="{StaticResource Hairline}"/>
+   <Setter Property="Foreground" Value="{DynamicResource Highlight}"/>
+   <Setter Property="Background" Value="{DynamicResource Hairline}"/>
    <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ProgressBar">
     <Grid Name="PART_Track" Background="{TemplateBinding Background}" ClipToBounds="True">
      <Border Name="PART_Indicator" HorizontalAlignment="Left" Background="{TemplateBinding Foreground}"/>
      <Rectangle Name="Stripes" Visibility="Collapsed">
       <Rectangle.Fill>
        <DrawingBrush TileMode="Tile" Viewport="0,0,18,18" ViewportUnits="Absolute" Viewbox="0,0,18,18" ViewboxUnits="Absolute">
-        <DrawingBrush.Drawing><GeometryDrawing Brush="{StaticResource Ink}" Geometry="M-9,18 L9,0 18,0 0,18 Z M9,18 L18,9 18,18 Z"/></DrawingBrush.Drawing>
+        <DrawingBrush.Drawing><GeometryDrawing Brush="{DynamicResource Ink}" Geometry="M-9,18 L9,0 18,0 0,18 Z M9,18 L18,9 18,18 Z"/></DrawingBrush.Drawing>
        </DrawingBrush>
       </Rectangle.Fill>
      </Rectangle>
@@ -268,20 +296,26 @@
    <Setter Property="FontWeight" Value="{DynamicResource LabelWeight}"/>
    <Setter Property="Background" Value="{DynamicResource Surface}"/>
    <Setter Property="Template" Value="{DynamicResource CelButton}"/>
+   <Style.Triggers>
+    <Trigger Property="IsMouseOver" Value="True"><Setter Property="Background" Value="{DynamicResource Hover}"/></Trigger>
+   </Style.Triggers>
   </Style>
   <Style x:Key="Primary" TargetType="Button" BasedOn="{StaticResource Action}">
    <Setter Property="Background" Value="{DynamicResource Red}"/>
    <Setter Property="Foreground" Value="{DynamicResource OnAccent}"/>
    <Setter Property="BorderBrush" Value="{DynamicResource Red}"/>
+   <Style.Triggers>
+    <Trigger Property="IsMouseOver" Value="True"><Setter Property="Background" Value="{DynamicResource RedHover}"/></Trigger>
+   </Style.Triggers>
   </Style>
   <Style x:Key="Glyph" TargetType="TextBlock">
    <Setter Property="FontFamily" Value="Segoe MDL2 Assets"/><Setter Property="FontSize" Value="15"/>
    <Setter Property="VerticalAlignment" Value="Center"/><Setter Property="Margin" Value="0,0,7,0"/>
   </Style>
   <ControlTemplate x:Key="ExpandedPreview" TargetType="ContentControl">
-   <Border Margin="12" BorderBrush="{StaticResource Ink}" BorderThickness="{StaticResource Outline}" Background="{StaticResource Surface}">
+   <Border Margin="12" BorderBrush="{DynamicResource Rule}" BorderThickness="{StaticResource Outline}" Background="{DynamicResource Surface}">
     <DockPanel>
-     <Border DockPanel.Dock="Top" Background="{StaticResource Band}" Padding="12,8" BorderBrush="{StaticResource Ink}" BorderThickness="0,0,0,2">
+     <Border DockPanel.Dock="Top" Background="{DynamicResource Band}" Padding="12,8" BorderBrush="{DynamicResource Rule}" BorderThickness="0,0,0,2">
       <DockPanel>
        <TextBlock DockPanel.Dock="Right" Text="Esc 关闭" Margin="12,0,0,0" FontSize="12" VerticalAlignment="Center"/>
        <TextBlock Text="{TemplateBinding Tag}" ToolTip="{TemplateBinding Tag}" FontWeight="Bold" TextTrimming="CharacterEllipsis"/>
@@ -293,10 +327,10 @@
   </ControlTemplate>
   <ControlTemplate x:Key="MenuFrame" TargetType="ContentControl">
    <Grid MinWidth="190" MaxHeight="640" SnapsToDevicePixels="True">
-    <Border Background="{StaticResource Ink}" Margin="3,3,0,0"/>
-    <Border Background="{StaticResource Surface}" BorderBrush="{StaticResource Ink}" BorderThickness="2" Margin="0,0,3,3">
+    <Border Background="{DynamicResource Shadow}" Margin="3,3,0,0"/>
+    <Border Background="{DynamicResource Surface}" BorderBrush="{DynamicResource Rule}" BorderThickness="2" Margin="0,0,3,3">
      <DockPanel>
-      <Border DockPanel.Dock="Top" Background="{StaticResource Band}" BorderBrush="{StaticResource Ink}" BorderThickness="0,0,0,1" Height="6"/>
+      <Border DockPanel.Dock="Top" Background="{DynamicResource Match}" BorderBrush="{DynamicResource Rule}" BorderThickness="0,0,0,1" Height="6"/>
       <ScrollViewer Margin="3" Focusable="False" HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
        <ContentPresenter/>
       </ScrollViewer>
@@ -307,7 +341,7 @@
   <Style TargetType="ContextMenu">
    <Setter Property="FontFamily" Value="{StaticResource BodyFont}"/>
    <Setter Property="FontSize" Value="{StaticResource BodySize}"/>
-   <Setter Property="Foreground" Value="{StaticResource Ink}"/>
+   <Setter Property="Foreground" Value="{DynamicResource Ink}"/>
    <Setter Property="HasDropShadow" Value="False"/>
    <Setter Property="UseLayoutRounding" Value="True"/>
    <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ContextMenu">
@@ -316,11 +350,11 @@
   </Style>
   <Style x:Key="{x:Static MenuItem.SeparatorStyleKey}" TargetType="Separator">
    <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Separator">
-    <Border Height="1" Margin="7,4" Background="{StaticResource Hairline}"/>
+    <Border Height="1" Margin="7,4" Background="{DynamicResource Hairline}"/>
    </ControlTemplate></Setter.Value></Setter>
   </Style>
   <Style TargetType="MenuItem">
-   <Setter Property="Foreground" Value="{StaticResource Ink}"/>
+   <Setter Property="Foreground" Value="{DynamicResource Ink}"/>
    <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="MenuItem">
     <Border Name="Row" Background="Transparent" BorderBrush="Transparent" BorderThickness="2" MinHeight="33" Padding="6,3,9,3">
      <Grid>
@@ -340,15 +374,16 @@
      <Trigger Property="InputGestureText" Value=""><Setter TargetName="Shortcut" Property="Visibility" Value="Collapsed"/></Trigger>
      <Trigger Property="HasItems" Value="True"><Setter TargetName="Arrow" Property="Visibility" Value="Visible"/></Trigger>
      <Trigger Property="IsHighlighted" Value="True">
-      <Setter TargetName="Row" Property="Background" Value="{StaticResource Selection}"/>
-      <Setter TargetName="Row" Property="BorderBrush" Value="{StaticResource Ink}"/>
+      <Setter TargetName="Row" Property="Background" Value="{DynamicResource Selection}"/>
+      <Setter TargetName="Row" Property="BorderBrush" Value="{DynamicResource Signal}"/>
      </Trigger>
      <Trigger Property="IsSubmenuOpen" Value="True">
-      <Setter TargetName="Row" Property="Background" Value="{StaticResource Band}"/>
-      <Setter TargetName="Row" Property="BorderBrush" Value="{StaticResource Ink}"/>
+      <Setter Property="Foreground" Value="{DynamicResource BandInk}"/>
+      <Setter TargetName="Row" Property="Background" Value="{DynamicResource Band}"/>
+      <Setter TargetName="Row" Property="BorderBrush" Value="{DynamicResource Signal}"/>
      </Trigger>
-     <Trigger Property="IsPressed" Value="True"><Setter TargetName="Row" Property="Background" Value="{StaticResource Hover}"/></Trigger>
-     <Trigger Property="IsEnabled" Value="False"><Setter Property="Foreground" Value="#71717C"/></Trigger>
+     <Trigger Property="IsPressed" Value="True"><Setter TargetName="Row" Property="Background" Value="{DynamicResource Hover}"/></Trigger>
+     <Trigger Property="IsEnabled" Value="False"><Setter Property="Foreground" Value="{DynamicResource Disabled}"/></Trigger>
     </ControlTemplate.Triggers>
    </ControlTemplate></Setter.Value></Setter>
   </Style>
@@ -391,7 +426,7 @@
   <Style TargetType="DataGridColumnHeader">
    <Setter Property="FocusVisualStyle" Value="{StaticResource KeyboardFocus}"/>
    <Setter Property="FontWeight" Value="{DynamicResource LabelWeight}"/>
-   <Setter Property="Background" Value="{DynamicResource Band}"/><Setter Property="Foreground" Value="{DynamicResource Muted}"/><Setter Property="BorderBrush" Value="{DynamicResource Rule}"/><Setter Property="BorderThickness" Value="0,0,0,1"/><Setter Property="Padding" Value="12,0"/>
+   <Setter Property="Background" Value="{DynamicResource Band}"/><Setter Property="Foreground" Value="{DynamicResource BandInk}"/><Setter Property="BorderBrush" Value="{DynamicResource Rule}"/><Setter Property="BorderThickness" Value="0,0,0,1"/><Setter Property="Padding" Value="12,0"/>
    <Setter Property="ContentTemplate"><Setter.Value><DataTemplate>
     <StackPanel Orientation="Horizontal">
      <TextBlock Text="{Binding}"/>
@@ -433,7 +468,7 @@
    </ControlTemplate.Triggers>
   </ControlTemplate>
  </Window.Resources>
- <Grid Background="{DynamicResource CanvasBrush}">
+ <Grid Background="{DynamicResource CanvasBrush}" TextElement.Foreground="{DynamicResource Ink}">
   <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
   <DockPanel Margin="16" Height="44">
    <DockPanel.Resources>
@@ -443,11 +478,15 @@
      <Setter Property="FontWeight" Value="{DynamicResource LabelWeight}"/>
     </Style>
    </DockPanel.Resources>
-   <Button Name="Options" DockPanel.Dock="Right" Margin="8,2,0,2" ToolTip="搜索偏好、索引状态与内存驻留"><StackPanel Orientation="Horizontal"><TextBlock Style="{StaticResource Glyph}" Text="&#xE713;"/><TextBlock Text="选项"/></StackPanel></Button>
+   <Button Name="Options" DockPanel.Dock="Right" Margin="8,2,0,2" ToolTip="深色模式、搜索偏好、索引状态与内存驻留"><StackPanel Orientation="Horizontal"><TextBlock Style="{StaticResource Glyph}" Text="&#xE713;"/><TextBlock Text="选项"/></StackPanel></Button>
    <Button Name="Saved" DockPanel.Dock="Right" Margin="8,2,0,2" ToolTip="Ctrl+D 收藏或取消，Alt+↑/↓ 浏览历史"><StackPanel Orientation="Horizontal"><TextBlock Style="{StaticResource Glyph}" Text="&#xE734;"/><TextBlock Text="收藏与历史"/></StackPanel></Button>
    <Button Name="Space" DockPanel.Dock="Right" Margin="8,2,0,2" ToolTip="按当前搜索条件分析磁盘空间"><StackPanel Orientation="Horizontal"><TextBlock Style="{StaticResource Glyph}" Text="&#xE7B8;"/><TextBlock Text="空间分析"/></StackPanel></Button>
    <Button Name="ConvertFiles" DockPanel.Dock="Right" Visibility="Collapsed" Margin="8,2,0,2" ToolTip="文件转换，可直接拖入文件"><StackPanel Orientation="Horizontal"><TextBlock Style="{StaticResource Glyph}" Text="&#xE8AB;"/><TextBlock Text="转换"/></StackPanel></Button>
-   <Button Name="Refresh" DockPanel.Dock="Right" Margin="8,2,0,2" ToolTip="刷新索引和当前结果 (F5)"><StackPanel Orientation="Horizontal"><TextBlock Style="{StaticResource Glyph}" Text="&#xE72C;"/><TextBlock Text="刷新"/></StackPanel></Button>
+   <Button Name="Refresh" DockPanel.Dock="Right" Margin="4,2,0,2" ToolTip="刷新索引和当前结果 (F5)"><StackPanel Orientation="Horizontal"><TextBlock Style="{StaticResource Glyph}" Text="&#xE72C;"/><TextBlock Text="刷新"/></StackPanel></Button>
+   <Button Name="Theme" DockPanel.Dock="Right" Margin="4,2,0,2" Width="34"
+           ToolTip="{DynamicResource ThemeAction}" AutomationProperties.Name="{DynamicResource ThemeAction}">
+    <TextBlock Style="{StaticResource Glyph}" Margin="0" Text="{DynamicResource ThemeIcon}"/>
+   </Button>
    <Border BorderBrush="{DynamicResource Edge}" Background="{DynamicResource Surface}" BorderThickness="{DynamicResource Outline}" CornerRadius="{DynamicResource Radius}" Margin="0,0,4,0">
     <DockPanel Margin="3">
      <TextBlock Style="{StaticResource Glyph}" Margin="12,0,8,0" Foreground="{DynamicResource Accent}" FontSize="17" Text="&#xE721;"/>
@@ -457,7 +496,7 @@
      <Border DockPanel.Dock="Right" Background="{DynamicResource Rule}" Width="1" Margin="4,6,0,6"/>
      <Button Name="Clear" Visibility="Collapsed" BorderBrush="Transparent" DockPanel.Dock="Right" Background="Transparent" Padding="10,4" FontFamily="Segoe MDL2 Assets" Content="&#xE711;" AutomationProperties.Name="清空" ToolTip="清空 (Esc)"/>
      <Grid>
-      <TextBlock Name="Hint" Foreground="{DynamicResource Muted}" Margin="3,0" VerticalAlignment="Center" Text="搜索文件和文件夹    Ctrl+L" TextTrimming="CharacterEllipsis" IsHitTestVisible="False"/>
+      <TextBlock Name="Hint" Foreground="{DynamicResource Muted}" Margin="3,0" VerticalAlignment="Center" Text="搜索文件和文件夹" TextTrimming="CharacterEllipsis" IsHitTestVisible="False"/>
       <TextBox Name="Query" Background="Transparent" BorderThickness="0" MaxLength="512" VerticalContentAlignment="Center" FontSize="{DynamicResource QuerySize}" AutomationProperties.Name="文件和文件夹搜索" ToolTip="file: 仅文件    folder: 仅文件夹    ext:jpg;png 扩展名    path: 匹配路径&#10;D: 限定盘符    空格 同时满足    | 任一组    ! 排除    双引号 保留空格&#10;size:&gt;1mb 文件大小    dm:today 修改日期    !dir:temp 排除 temp 目录下的内容&#10;py:重qing 拼音混输    jp:cq 首字母    regex:^报告 正则表达式&#10;找:D盘超过1GB的视频    case:ReadMe 区分大小写    whole:read 整词&#10;dc:today 创建日期    da:today 访问日期    empty: 空文件夹&#10;dupe: 重复文件    content:关键词 搜索文本（单文件最多 8 MiB）&#10;建议先输入目录和扩展名，再加实时条件，按 F5 重新检查&#10;fuzzy:rdme 模糊匹配    Alt+↑/↓ 浏览历史"/>
      </Grid>
     </DockPanel>
@@ -473,7 +512,7 @@
      <DockPanel>
       <DockPanel DockPanel.Dock="Top" Background="{DynamicResource Band}" Height="32">
        <Button Name="ExpandPreview" DockPanel.Dock="Right" Content="放大" FontSize="12" Padding="6,1" Margin="0,4,5,4" IsEnabled="False" ToolTip="放大查看当前预览"/>
-       <CheckBox Name="PreviewEnabled" IsChecked="True" Content="文件预览" VerticalContentAlignment="Center" VerticalAlignment="Center" Margin="7,0,0,0" FontWeight="Bold" ToolTip="自动预览单选文件的内容"/>
+       <CheckBox Name="PreviewEnabled" Foreground="{DynamicResource BandInk}" IsChecked="True" Content="文件预览" VerticalContentAlignment="Center" VerticalAlignment="Center" Margin="7,0,0,0" FontWeight="Bold" ToolTip="自动预览单选文件的内容"/>
       </DockPanel>
       <Grid Name="PreviewBody" Margin="6">
        <Image Name="PreviewPicture" Stretch="Uniform" StretchDirection="DownOnly" RenderOptions.BitmapScalingMode="HighQuality" AutomationProperties.Name="文件缩略图"/>
@@ -564,8 +603,8 @@
        <Border Name="Line" HorizontalAlignment="Left" Width="3"/>
       </Grid>
       <ControlTemplate.Triggers>
-       <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Line" Property="Background" Value="Gray"/></Trigger>
-       <Trigger Property="IsDragging" Value="True"><Setter TargetName="Line" Property="Background" Value="Gray"/></Trigger>
+       <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Line" Property="Background" Value="{DynamicResource Splitter}"/></Trigger>
+       <Trigger Property="IsDragging" Value="True"><Setter TargetName="Line" Property="Background" Value="{DynamicResource Splitter}"/></Trigger>
       </ControlTemplate.Triggers>
      </ControlTemplate>
     </GridSplitter.Template>
@@ -578,7 +617,7 @@
   </Border>
   <Border Grid.Row="3" Background="{DynamicResource Band}" Padding="14,7" BorderThickness="0,3,0,0"
           BorderBrush="{DynamicResource Rule}" TextElement.FontWeight="{DynamicResource LabelWeight}">
-   <DockPanel><TextBlock Name="IndexStatus" DockPanel.Dock="Right" Margin="12,0,0,0" MaxWidth="420" TextTrimming="CharacterEllipsis" Foreground="{DynamicResource Muted}"/><TextBlock Name="Status" Foreground="{DynamicResource Accent}" TextTrimming="CharacterEllipsis"/></DockPanel>
+   <DockPanel><TextBlock Name="IndexStatus" DockPanel.Dock="Right" Margin="12,0,0,0" MaxWidth="420" TextTrimming="CharacterEllipsis" Foreground="{DynamicResource Muted}"/><TextBlock Name="Status" Foreground="{DynamicResource BandInk}" TextTrimming="CharacterEllipsis"/></DockPanel>
   </Border>
  </Grid>
 </Window>

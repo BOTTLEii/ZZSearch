@@ -268,7 +268,7 @@ partial class Search {
         previewActive=true;
         string photo=Path.Combine(folder,"示例.png");
         var data=new Hit[]{new Hit(0),new Hit(1),new Hit(2),new Hit(3)};
-        data[0].Load(photo,100,0);
+        data[0].Load(photo,100,0,highlights:new[]{new[]{0,2}});
         data[1].Load(file,16,0);
         data[2].Load(folder,0,0,true);
         grid.ItemsSource=data;
@@ -314,6 +314,23 @@ partial class Search {
         await settle();
         check(image.Source!=null && expand.IsEnabled,"picture_selected");
         CheckMenus(check);
+        // 复用已布局的菜单、结果行和预览，确认切换不会重建选区或丢失样本。
+        var theme=Get<Button>("Theme");
+        var light=grid.Background;
+        var picture=image.Source;
+        theme.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        layout(1064,610);
+        check(DarkMode && grid.Background!=light && input.Foreground==win.Foreground &&
+            grid.ContextMenu.Foreground==win.Foreground && enable.Foreground==win.FindResource("BandInk") &&
+            grid.SelectedItem==data[0] && image.Source==picture,"dark_theme");
+        SaveLayout(root,"Preview-dark");
+        SaveLayout(grid.ContextMenu,"Menu-dark");
+        var options=BuildMenu(false);
+        var dark=options.Items.OfType<MenuItem>().Single(x=>x.Header is TextBlock && ((TextBlock)x.Header).Text=="深色模式");
+        check(dark.IsChecked && dark.IsEnabled,"theme_option");
+        dark.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+        layout(1064,610);
+        check(!DarkMode && grid.Background==light && grid.SelectedItem==data[0] && image.Source==picture,"light_theme");
         foreach(var size in new[]{new Size(804,350),new Size(1064,610),new Size(1050,837),new Size(1920,1080)}){
             int w=(int)size.Width,h=(int)size.Height;
             layout(w,h);
@@ -392,7 +409,7 @@ partial class Search {
         settingsKey=sandbox;
         try{
             enable.IsChecked=false;
-            SaveSettings();
+            ToggleTheme();
             sidebarOffset=0;
             enable.IsChecked=true;
             ReadSettings();
@@ -402,6 +419,7 @@ partial class Search {
             var restored=new Search{settingsKey=sandbox};
             restored.ReadSettings();
             check(restored.win.Width==1280 && restored.win.Height==720,"window_restore");
+            check(restored.DarkMode && restored.grid.Background.ToString()==grid.Background.ToString(),"theme_restore");
             restored.FitWindow(new Size(1152,640));
             check(restored.win.Width==1152 && restored.win.Height==640,"window_fit");
             restored.RememberWindowSize(new Size(1152,640));
@@ -409,11 +427,13 @@ partial class Search {
             check(restored.win.Width==1280 && restored.win.Height==720,"window_preference");
             restored.win.Close();
             using(var key=Microsoft.Win32.Registry.CurrentUser.OpenSubKey(sandbox,true)){
+                key.SetValue("DarkMode","bad");
                 key.SetValue("WindowWidth","bad");
                 key.SetValue("WindowHeight",-1);
             }
             var invalid=new Search{settingsKey=sandbox};
             invalid.ReadSettings();
+            check(!invalid.DarkMode,"theme_fallback");
             check(invalid.win.Width==1400 && invalid.win.Height==800,"window_fallback");
             invalid.win.Close();
         }finally{

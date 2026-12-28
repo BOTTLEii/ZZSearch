@@ -128,6 +128,23 @@ static partial class Service {
             if(action!=GroupAction.Check)store.Commit();
         }finally{Marshal.ReleaseComObject(store);}
     }
+    [DllImport("dwmapi.dll")]
+    static extern int DwmSetWindowAttribute(IntPtr hwnd,int attribute,ref int value,int size);
+    static readonly DependencyProperty DarkTitleBar=DependencyProperty.RegisterAttached(
+        "DarkTitleBar",typeof(bool),typeof(Service),new PropertyMetadata(false,(o,e)=>UpdateTitleBar((Window)o)));
+    internal static void TrackTitleBar(Window window){
+        window.SetResourceReference(DarkTitleBar,"IsDark");
+        window.SourceInitialized+=delegate{UpdateTitleBar(window);};
+    }
+    static void UpdateTitleBar(Window window){
+        var hwnd=new WindowInteropHelper(window).Handle;
+        if(hwnd==IntPtr.Zero)return;
+        const int UseImmersiveDarkMode=20;
+        int value=(bool)window.GetValue(DarkTitleBar)?1:0;
+        // 旧系统不支持深色标题栏时保留系统外观，客户区照常切换。
+        if(DwmSetWindowAttribute(hwnd,UseImmersiveDarkMode,ref value,sizeof(int))<0 && value!=0)
+            System.Diagnostics.Trace.TraceWarning("当前系统不支持深色标题栏。");
+    }
     static void SetTaskbarGroup(Window window){
         var hwnd=new WindowInteropHelper(window).Handle;
         if(!window.ShowInTaskbar)return;

@@ -57,6 +57,24 @@ static partial class Service {
         using(var stream=typeof(Service).Assembly.GetManifestResourceStream("ZZSearch.ico"))
             return BitmapFrame.Create(stream,BitmapCreateOptions.PreservePixelFormat,BitmapCacheOption.OnLoad);
     });
+#if !PORTABLE
+    internal const string Preferences=@"Software\ZZSearch\Search";
+#endif
+    internal static void ApplyPalette(Window window,bool dark){
+        var palette=(ResourceDictionary)window.Resources[dark?"DarkPalette":"LightPalette"];
+        var merged=window.Resources.MergedDictionaries;
+        var previous=merged.Count==0?null:merged[0];
+        if(previous==palette)return;
+        if(previous==null)merged.Add(palette);
+        else merged[0]=palette;
+        // 自动生成的工具提示在独立的弹出层中，只能从应用资源查找颜色。
+        var app=Application.Current;
+        if(app!=null && app.MainWindow==window){
+            var shared=app.Resources.MergedDictionaries;
+            if(previous!=null)shared.Remove(previous);
+            shared.Add(palette);
+        }
+    }
     internal static Window LoadWindow(string name){
         Window window;
         var context=new ParserContext();
@@ -64,6 +82,7 @@ static partial class Service {
         using(var stream=typeof(Service).Assembly.GetManifestResourceStream(name))
             window=(Window)XamlReader.Load(stream,context);
         window.Icon=appIcon.Value;
+        if(window.WindowStyle!=WindowStyle.None)TrackTitleBar(window);
         KeyboardFocusBorder.Track(window);
         window.SourceInitialized+=delegate{SetTaskbarGroup(window);};
         return window;
@@ -556,10 +575,16 @@ partial class Search {
         nextCollection=GC.CollectionCount(0)+8;
         nextTrim=Stopwatch.GetTimestamp()+30*Stopwatch.Frequency;
     }
+    bool DarkMode {get{return (bool)win.FindResource("IsDark");}}
+    void ToggleTheme(){
+        Service.ApplyPalette(win,!DarkMode);
+        SaveSettings();
+    }
     void ReadSettings(){
         try{
             using(var key=Microsoft.Win32.Registry.CurrentUser.OpenSubKey(settingsKey)){
                 if(key==null)return;
+                Service.ApplyPalette(win,Equals(key.GetValue("DarkMode"),1));
                 ReadWindowSize(key,win,"Window");
                 Get<CheckBox>("PreviewEnabled").IsChecked=!Equals(key.GetValue("FilePreview"),0);
                 ReadPlaces(key);
@@ -595,6 +620,7 @@ partial class Search {
         try{
             using(var key=Microsoft.Win32.Registry.CurrentUser.CreateSubKey(settingsKey)){
                 SavePlaces(key);
+                key.SetValue("DarkMode",DarkMode?1:0);
                 key.SetValue("FilePreview",Get<CheckBox>("PreviewEnabled").IsChecked==true?1:0);
                 key.SetValue("HistoryEnabled",remember?1:0);
                 key.SetValue("GlobalHotkey",useHotkey?1:0);
@@ -737,7 +763,7 @@ partial class Search {
         }));
         return menu;
     }
-    void Menu(bool saved){
+    ContextMenu BuildMenu(bool saved){
         var button=Get<Button>(saved?"Saved":"Options");
         var menu=CommandMenu(button);
         if(saved){
@@ -754,6 +780,7 @@ partial class Search {
             }
             if(history.Count>0)menu.Items.Add(Entry("清空历史记录",delegate{history.Clear();historyIndex=-1;draft=null;lastRecorded=input.Text.Trim();SaveSettings();}));
         }else{
+            menu.Items.Add(Entry("深色模式",ToggleTheme,DarkMode));
             menu.Items.Add(Entry("全局唤起窗口    Ctrl+Alt+空格",delegate{Hotkey(!useHotkey,true);},hotkeySource!=null));
             menu.Items.Add(Entry("为英文关键词补充拼音结果",delegate{autoPinyin=!autoPinyin;SaveSettings();Run(false,true);},autoPinyin));
             menu.Items.Add(Entry("按相关性排序",async delegate{await ToggleRelevance();},sortColumn==null));
@@ -794,7 +821,7 @@ partial class Search {
             }
 #endif
         }
-        menu.IsOpen=true;
+        return menu;
     }
     long nextCheck;
     static bool ExpiredView(Exception error){
@@ -1373,6 +1400,7 @@ partial class Search {
         // 避免退格、选区替换时同步等待释放，不改变输入法和辅助功能。
         Thread.CurrentThread.DisableComObjectEagerCleanup();
         win=Service.LoadWindow("Search.xaml");
+        Service.ApplyPalette(win,false);
         // 首页用同一图标的最大尺寸帧，避免在高 DPI 屏幕上放大标题栏的小图。
         Get<Image>("WelcomeIcon").Source=((BitmapFrame)win.Icon).Decoder.Frames.OrderByDescending(frame=>frame.PixelWidth).First();
         input=Get<TextBox>("Query");grid=Get<SearchGrid>("Files");
@@ -1429,9 +1457,10 @@ partial class Search {
         }
         grid.ContextMenu.Opened+=delegate{UpdateFileMenu(true);};
         SetupSpace();
-        Get<Button>("Saved").Click+=delegate{Menu(true);};
+        Get<Button>("Saved").Click+=delegate{BuildMenu(true).IsOpen=true;};
         Get<ComboBox>("Category").SelectionChanged+=delegate{Run(false,true);};
-        Get<Button>("Options").Click+=delegate{Menu(false);};
+        Get<Button>("Options").Click+=delegate{BuildMenu(false).IsOpen=true;};
+        Get<Button>("Theme").Click+=delegate{ToggleTheme();};
         win.Activated+=delegate{timer.Interval=TimeSpan.FromMilliseconds(WatchMs);};
         win.Deactivated+=delegate{timer.Interval=TimeSpan.FromMilliseconds(1500);};
         timer.Tick+=async delegate{
@@ -2497,11 +2526,7 @@ partial class Search {
     static int OpenWindow(){
         var app=new Application();
         var ui=new Search();
-#if PORTABLE
         ui.settingsKey=Service.Preferences;
-#else
-        ui.settingsKey=@"Software\ZZSearch\Search";
-#endif
         ui.ReadSettings();
         ui.previewActive=true;
         return ui.RunWithTray(app);

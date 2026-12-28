@@ -26,8 +26,12 @@ sealed class SpaceItem {
     public string Detail {get{
         return detail??(detail=String.Format("{0}   ·   {1:P1}   ·   {2:N0} 个文件    {3}",Size,share,Files,Full??"其他（合并小项或未显示名称的项目）"));
     }}
-    public Brush Swatch {get;private set;}
-    public Brush Fill {get;private set;}
+    int color;
+    public Brush Swatch {get{return colors[color];}}
+    internal Brush Fill(bool dark,bool alternate){
+        if(alternate)return dark?darkFolder:lightFolder;
+        return dark?darkFills[color]:fills[color];
+    }
     static SolidColorBrush Lighten(Brush brush,double white){
         var c=((SolidColorBrush)brush).Color;
         Func<byte,byte> mix=x=>(byte)Math.Round(x+(255-x)*white);
@@ -35,16 +39,20 @@ sealed class SpaceItem {
         fill.Freeze();
         return fill;
     }
+    static Brush FrozenBrush(string value){
+        // 后台容量查询可能先初始化此类型。冻结只读画刷，供界面线程绑定和绘制。
+        var brush=(Brush)new BrushConverter().ConvertFromString(value);
+        brush.Freeze();
+        return brush;
+    }
     static readonly Brush[] colors=new[]{"#A4B49A","#A5ADCE","#84B7AB","#D9B77F","#89AEC9","#ADB4B9","#D39C83","#CFC7B9"}
-        .Select(s=>{
-            // 后台容量查询可能先初始化此类型。冻结只读画刷，供界面线程绑定和绘制。
-            var brush=(Brush)new BrushConverter().ConvertFromString(s);
-            brush.Freeze();
-            return brush;
-        }).ToArray();
+        .Select(FrozenBrush).ToArray();
     // 将白色覆盖层预混到调色板中，避免每个矩形单独建立透明层。
     static readonly Brush[] fills=colors.Select(c=>Lighten(c,.3)).ToArray();
-    internal static readonly Brush LightFolderFill=Lighten(colors[0],.58);
+    static readonly Brush lightFolder=Lighten(colors[0],.58);
+    static readonly Brush[] darkFills=new[]{"#435D4D","#424D78","#235F60","#79562D","#32577D","#434F62","#76483F","#514E51"}
+        .Select(FrozenBrush).ToArray();
+    static readonly Brush darkFolder=FrozenBrush("#2C403B");
     static int ColorIndex(string name,bool folder){
         if(folder)return 0;
         if(name.Length==0)return 7;
@@ -76,9 +84,7 @@ sealed class SpaceItem {
             if(scopeBytes.HasValue && index!=0)continue;
             var parent=nodes[index];
             var item=new SpaceItem{Name=(string)row[1],Folder=(bool)row[2],Bytes=Convert.ToUInt64(row[3]),Files=Convert.ToInt32(row[4])};
-            int color=ColorIndex(item.Name,item.Folder);
-            item.Swatch=colors[color];
-            item.Fill=fills[color];
+            item.color=ColorIndex(item.Name,item.Folder);
             if(item.Name.Length!=0)item.Full=parent.Full.TrimEnd('\\')+"\\"+item.Name;
             parent.Children.Add(item);
             if(parent==root){root.Bytes+=item.Bytes;root.Files+=item.Files;}
@@ -100,7 +106,14 @@ sealed class SpaceMap : FrameworkElement {
     readonly Dictionary<string,SpaceItem> expanded=new Dictionary<string,SpaceItem>();
     // 鼠标经过、切换选择只改覆盖层，保留底图和文字的绘制指令。
     readonly DrawingVisual outline=new DrawingVisual();
-    public SpaceMap(){AddVisualChild(outline);}
+    static readonly DependencyProperty DarkModeProperty=DependencyProperty.Register(
+        "DarkMode",typeof(bool),typeof(SpaceMap),new FrameworkPropertyMetadata(false,FrameworkPropertyMetadataOptions.AffectsRender,
+            (o,e)=>((SpaceMap)o).labels.Clear()));
+    bool DarkMode {get{return (bool)GetValue(DarkModeProperty);}}
+    public SpaceMap(){
+        AddVisualChild(outline);
+        SetResourceReference(DarkModeProperty,"IsDark");
+    }
     protected override int VisualChildrenCount {get{return 1;}}
     protected override Visual GetVisualChild(int index){
         if(index!=0)throw new ArgumentOutOfRangeException("index");
@@ -144,8 +157,8 @@ sealed class SpaceMap : FrameworkElement {
         using(var dc=outline.RenderOpen()){
             if(selected==null && hovered==null)return;
             foreach(var pair in boxes){
-                if(pair.Value==selected)dc.DrawRoundedRectangle(null,focus,pair.Key,5,5);
-                else if(pair.Value==hovered)dc.DrawRoundedRectangle(null,hover,pair.Key,5,5);
+                if(pair.Value==selected)dc.DrawRoundedRectangle(null,DarkMode?darkFocus:focus,pair.Key,5,5);
+                else if(pair.Value==hovered)dc.DrawRoundedRectangle(null,DarkMode?darkHover:hover,pair.Key,5,5);
             }
         }
     }
@@ -190,6 +203,9 @@ sealed class SpaceMap : FrameworkElement {
     static readonly Brush ink=new SolidColorBrush(Color.FromRgb(38,49,49));
     static readonly Pen hover=new Pen(new SolidColorBrush(Color.FromArgb(160,38,83,74)),1.5);
     static readonly Pen focus=new Pen(new SolidColorBrush(Color.FromRgb(38,83,74)),2);
+    static readonly Brush darkInk=new SolidColorBrush(Color.FromRgb(244,248,255));
+    static readonly Pen darkHover=new Pen(new SolidColorBrush(Color.FromRgb(142,216,255)),1.5);
+    static readonly Pen darkFocus=new Pen(new SolidColorBrush(Color.FromRgb(255,210,95)),2);
     static readonly Typeface normal=new Typeface("Microsoft YaHei UI");
     static readonly Typeface strong=new Typeface(normal.FontFamily,FontStyles.Normal,FontWeights.SemiBold,FontStretches.Normal);
     // 同名标签可能同时出现在多个宽度的图块中。每种字号和字重保留少量截断版本，
@@ -211,7 +227,7 @@ sealed class SpaceMap : FrameworkElement {
             if(pair.Key==limit){drawing=pair.Value;break;}
         }
         if(drawing==null){
-            var text=new FormattedText(value,CultureInfo.CurrentCulture,FlowDirection.LeftToRight,bold?strong:normal,size,ink,dpi);
+            var text=new FormattedText(value,CultureInfo.CurrentCulture,FlowDirection.LeftToRight,bold?strong:normal,size,DarkMode?darkInk:ink,dpi);
             text.MaxLineCount=1;text.Trimming=TextTrimming.CharacterEllipsis;
             if(label.Drawings.Count==0){
                 label.Width=text.WidthIncludingTrailingWhitespace;
@@ -236,7 +252,7 @@ sealed class SpaceMap : FrameworkElement {
         boxes.Add(new KeyValuePair<Rect,SpaceItem>(r,item));
         double radius=top?8:4;
         // 相邻目录交替使用两种底色，连续展开时仍能看清每层的标题和边界。
-        var fill=item.Folder && depth%2==0?SpaceItem.LightFolderFill:item.Fill;
+        var fill=item.Fill(DarkMode,item.Folder && depth%2==0);
         dc.DrawRoundedRectangle(fill,null,r,radius,radius);
         if(r.Width>=56 && r.Height>=24){
             SpaceItem content;

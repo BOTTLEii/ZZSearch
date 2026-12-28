@@ -51,6 +51,7 @@ partial class Search {
                 Width=Math.Min(880,SystemParameters.WorkArea.Width*.9),Height=Math.Min(720,SystemParameters.WorkArea.Height*.9),
                 WindowStartupLocation=WindowStartupLocation.CenterOwner,Background=win.Background,Icon=win.Icon};
             dialog.Resources.MergedDictionaries.Add(win.Resources);
+            Service.TrackTitleBar(dialog);
             var frame=new ContentControl{Template=(ControlTemplate)win.Resources["ExpandedPreview"],Tag=Path.GetFileName(previewPath),
                 FontFamily=win.FontFamily,FontSize=win.FontSize,Foreground=win.Foreground,Focusable=false};
             dialog.Content=frame;

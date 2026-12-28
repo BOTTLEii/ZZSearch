@@ -130,6 +130,7 @@ sealed class ConvertPanel {
         Window.Icon=owner.Icon;
         if(owner.IsVisible)Window.Owner=owner;
         Window.Resources.MergedDictionaries.Add(owner.Resources);
+        Service.TrackTitleBar(Window);
         Service.EditMenu(Window,Get<TextBox>("PageRange"));
         list=Get<ListBox>("Files");
         list.ItemsSource=Files;

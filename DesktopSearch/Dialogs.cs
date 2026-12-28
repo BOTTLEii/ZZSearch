@@ -10,6 +10,14 @@ static class Dialogs {
         var dialog=Service.LoadWindow("Dialog.xaml");
         // 安装、更新助手也能在搜索窗口创建之前独立显示提示。
         var theme=owner??Service.LoadWindow("Search.xaml");
+        if(owner==null){
+            bool dark=false;
+            try{
+                using(var key=Microsoft.Win32.Registry.CurrentUser.OpenSubKey(Service.Preferences))
+                    dark=key!=null && Equals(key.GetValue("DarkMode"),1);
+            }catch(Exception e){System.Diagnostics.Trace.TraceWarning("无法读取窗口主题："+e.Message);}
+            Service.ApplyPalette(theme,dark);
+        }
         dialog.Resources.MergedDictionaries.Add(theme.Resources);
         if(owner==null)theme.Close();
         if(owner!=null && owner.IsVisible && owner.WindowState!=WindowState.Minimized){
