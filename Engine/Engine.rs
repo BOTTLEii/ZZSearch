@@ -236,18 +236,23 @@ struct Node {
     parent: u64,
     name: Box<str>,
 }
-// 名称集中保留一份 UTF-8 原文。低 15 位是字节数，第 16 位标记需额外折叠的非 ASCII 字符。
+// 名称集中保留一份 UTF-8 原文。低 15 位是字节数，另两位分别标记需要折叠及包含非 ASCII 字符。
 #[derive(Clone, Copy, Default)]
 struct Name(u64);
 impl Name {
     const MAX: usize = 0x7fff;
+    const POOL_LIMIT: usize = 1 << 47;
     fn push(pool: &mut String, value: &str) -> Self {
-        assert!(value.len() <= Self::MAX && pool.len() < 1 << 48);
-        let fold = !value.is_ascii()
+        assert!(value.len() <= Self::MAX && pool.len() < Self::POOL_LIMIT);
+        let non_ascii = !value.is_ascii();
+        let fold = non_ascii
             && value
                 .chars()
                 .any(|c| !c.is_ascii() && c.to_lowercase().ne([c]));
-        let bits = ((pool.len() as u64) << 16) | ((fold as u64) << 15) | value.len() as u64;
+        let bits = ((pool.len() as u64) << 17)
+            | ((non_ascii as u64) << 16)
+            | ((fold as u64) << 15)
+            | value.len() as u64;
         // 大型快照回放超过预留空间时，限制单次扩容，避免新增少量名称使整个池翻倍。
         if pool.len() >= 1024 * 1024 && pool.capacity() - pool.len() < value.len() {
             pool.reserve_exact(pool.len() / 16);
@@ -259,7 +264,7 @@ impl Name {
     #[inline]
     fn folded(self, pool: &str) -> std::borrow::Cow<'_, str> {
         let text = self.get(pool);
-        if self.0 & 0x8000 == 0 {
+        if !self.needs_fold() {
             text.into()
         } else {
             text.chars()
@@ -271,8 +276,17 @@ impl Name {
     fn len(self) -> usize {
         self.0 as usize & Self::MAX
     }
+    fn needs_fold(self) -> bool {
+        self.0 & 0x8000 != 0
+    }
+    fn is_ascii(self) -> bool {
+        self.0 & 0x10000 == 0
+    }
+    fn offset(self) -> usize {
+        (self.0 >> 17) as usize
+    }
     fn range(self) -> std::ops::Range<usize> {
-        let start = (self.0 >> 16) as usize;
+        let start = self.offset();
         start..start + self.len()
     }
     fn get(self, pool: &str) -> &str {
@@ -322,8 +336,40 @@ impl ByteMask {
         diff.wrapping_sub(0x0101_0101_0101_0101) & !diff & 0x8080_8080_8080_8080
     }
 }
+
+// 每个字节对应一位。ASCII 字母统一转小写，其他字节保持原值，UTF-8 多字节字符不受影响。
+#[cfg(target_arch = "x86_64")]
+struct BytePositions([std::arch::x86_64::__m256i; 2]);
+#[cfg(target_arch = "x86_64")]
+impl BytePositions {
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn load(bytes: &[u8; 64]) -> Self {
+        use std::arch::x86_64::*;
+        let fold = |x| {
+            // 把 A..Z 平移到有符号字节的最小端，只需比较一次。
+            let shifted = _mm256_add_epi8(x, _mm256_set1_epi8(i8::MIN.wrapping_sub(b'A' as i8)));
+            let upper = _mm256_cmpgt_epi8(_mm256_set1_epi8(i8::MIN + 26), shifted);
+            _mm256_or_si256(x, _mm256_and_si256(upper, _mm256_set1_epi8(32)))
+        };
+        // 按值转换，长度完全相同，任意位模式均有效，不要求名称池地址对齐。
+        let raw = unsafe { std::mem::transmute::<[u8; 64], [__m256i; 2]>(*bytes) };
+        Self(raw.map(fold))
+    }
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn hits(&self, q: u8) -> u64 {
+        use std::arch::x86_64::*;
+        let hits =
+            |x| _mm256_movemask_epi8(_mm256_cmpeq_epi8(x, _mm256_set1_epi8(q as i8))) as u32 as u64;
+        hits(self.0[0]) | (hits(self.0[1]) << 32)
+    }
+}
+
 struct Matcher {
     finder: Finder<'static>,
+    #[cfg(target_arch = "x86_64")]
+    short: bool,
     letter: Option<usize>,
     first: ByteMask,
     last: ByteMask,
@@ -345,17 +391,105 @@ impl Matcher {
             |byte: Option<&u8>| ByteMask::new(byte.copied().unwrap_or_default(), letter.is_some());
         Self {
             finder: Finder::new(key).into_owned(),
+            #[cfg(target_arch = "x86_64")]
+            short: !key.is_empty()
+                && !key.iter().any(u8::is_ascii_uppercase)
+                && std::arch::is_x86_feature_detected!("avx2"),
             first: mask(key.first()),
             last: mask(key.last()),
             letter,
         }
     }
+    // 只在已检测到 AVX2 的机器上从同一个只读池借用完整块。末尾不足一块时回退。
+    // 一个块可能跨过当前名称，所有匹配均须先按当前名称长度截断位图。
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    fn short_window<'a>(&self, name: Name, pool: &'a str) -> Option<&'a [u8; 64]> {
+        if !self.short || name.len() > 64 {
+            return None;
+        }
+        pool.as_bytes()[name.offset()..].first_chunk()
+    }
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    fn short_rank(&self, name: &[u8], window: &[u8; 64]) -> Option<usize> {
+        self.in_block(name, &BytePositions::load(window))
+    }
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn in_block(&self, name: &[u8], block: &BytePositions) -> Option<usize> {
+        let candidates = self.block_hits(name, block);
+        if candidates == 0 {
+            return None;
+        }
+        Some(self.rank_at(name, candidates.trailing_zeros() as usize))
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    fn short_hits(&self, name: &[u8], window: &[u8; 64]) -> u64 {
+        self.block_hits(name, &BytePositions::load(window))
+    }
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn block_hits(&self, name: &[u8], block: &BytePositions) -> u64 {
+        debug_assert!(self.short);
+        let key = self.finder.needle();
+        let Some(span) = name.len().checked_sub(key.len()) else {
+            return 0;
+        };
+        // 只保留能容纳完整查询词的起点，逐字节对齐求交集。
+        let valid = u64::MAX >> (63 - span);
+        let mut candidates = block.hits(key[0]) & valid;
+        for (i, &q) in key.iter().enumerate().skip(1) {
+            if candidates == 0 {
+                return 0;
+            }
+            candidates &= block.hits(q) >> i;
+        }
+        candidates
+    }
+
+    // 只对非空的 ASCII 字面量使用。整词边界不满足时仍须尝试重叠的下一处。
+    #[inline]
+    fn any_position(&self, name: Name, pool: &str, accept: impl Fn(usize) -> bool) -> bool {
+        debug_assert!(name.is_ascii() && !self.finder.needle().is_empty());
+        let bytes = &pool.as_bytes()[name.range()];
+        #[cfg(target_arch = "x86_64")]
+        if let Some(window) = self.short_window(name, pool) {
+            let mut hits = unsafe { self.short_hits(bytes, window) };
+            while hits != 0 {
+                if accept(hits.trailing_zeros() as usize) {
+                    return true;
+                }
+                hits &= hits - 1;
+            }
+            return false;
+        }
+        let mut offset = 0;
+        while let Some(pos) = self.find_bytes(&bytes[offset..]) {
+            let at = offset + pos;
+            if accept(at) {
+                return true;
+            }
+            offset = at + 1;
+        }
+        false
+    }
+
     #[inline]
     fn rank(&self, name: Name, pool: &str) -> Option<usize> {
-        if name.0 & 0x8000 != 0 {
+        if name.needs_fold() {
             return self.rank_bytes(name.folded(pool).as_bytes());
         }
-        self.rank_bytes(&pool.as_bytes()[name.range()])
+        let bytes = &pool.as_bytes()[name.range()];
+        #[cfg(target_arch = "x86_64")]
+        if let Some(window) = self.short_window(name, pool) {
+            return unsafe { self.short_rank(bytes, window) };
+        }
+        self.rank_bytes(bytes)
     }
     #[inline]
     fn find_bytes(&self, bytes: &[u8]) -> Option<usize> {
@@ -408,12 +542,16 @@ impl Matcher {
     #[inline]
     fn rank_bytes(&self, bytes: &[u8]) -> Option<usize> {
         let pos = self.find_bytes(bytes)?;
+        Some(self.rank_at(bytes, pos))
+    }
+    #[inline]
+    fn rank_at(&self, bytes: &[u8], pos: usize) -> usize {
         if pos != 0 {
-            return Some(CONTAINS);
+            return CONTAINS;
         }
         let key = self.finder.needle();
         let tail = &bytes[key.len()..];
-        Some(if tail.is_empty() {
+        if tail.is_empty() {
             0
         } else if tail.starts_with(b".") && tail.len() > 1 && !tail[1..].contains(&b'.') {
             if tail.eq_ignore_ascii_case(b".exe") || tail.eq_ignore_ascii_case(b".lnk") {
@@ -423,7 +561,7 @@ impl Matcher {
             }
         } else {
             PREFIX
-        })
+        }
     }
 }
 // 查询键的 56 位版本中，低 40 位标识路径，另外 16 位记录同一路径的属性变化。
@@ -1469,27 +1607,38 @@ impl Volume {
         )?;
         Some(path.into())
     }
-    // 逐项核验时由工作线程复用两块缓冲区。没有末级名称时只构造父目录路径。
-    fn write_path<'a>(
+    // 依次收集末级名称和各级父目录。只判断目录偏好时无需拼接完整路径。
+    fn path_parts<'a>(
         &'a self,
         mut parent: u64,
         leaf: Option<Name>,
         parts: &mut Vec<&'a str>,
-        path: &mut String,
     ) -> Option<()> {
         parts.clear();
-        path.clear();
+        let limit = self.dirs.len().min(PARENT_LIMIT) + usize::from(leaf.is_some());
         if let Some(name) = leaf {
             parts.push(name.get(&self.names));
         }
         while parent & 0xffff_ffff_ffff != 5 {
-            let dir = self.directory(parent)?;
-            if parts.len() > self.dirs.len() || parts.len() > 16384 {
+            if parts.len() >= limit {
                 return None;
             }
+            let dir = self.directory(parent)?;
             parts.push(dir.name.get(&self.names));
             parent = dir.parent;
         }
+        Some(())
+    }
+    // 逐项核验时由工作线程复用两块缓冲区。没有末级名称时只构造父目录路径。
+    fn write_path<'a>(
+        &'a self,
+        parent: u64,
+        leaf: Option<Name>,
+        parts: &mut Vec<&'a str>,
+        path: &mut String,
+    ) -> Option<()> {
+        path.clear();
+        self.path_parts(parent, leaf, parts)?;
         if path.capacity() == 0 {
             path.reserve_exact(3 + parts.iter().map(|s| s.len() + 1).sum::<usize>());
         }
@@ -1565,6 +1714,8 @@ pub struct Index {
 }
 // 文件与目录分别复用槽位。标志放在卷内位置，文件数增长不会改变已有目录的游标。
 const FOLDER: u32 = 1 << 31;
+// 只计父目录，末级文件或目录名不占用深度。
+const PARENT_LIMIT: usize = 16_384;
 // 仅保留候选行的位置，不在权限检查前创建全部路径或向客户端暴露候选总数。
 #[derive(Clone, Copy)]
 struct Candidate<'a> {
@@ -1743,7 +1894,6 @@ impl Index {
             for (flag, items) in query.sections(v) {
                 let mut parts = matches[(flag != 0) as usize]
                     .take()
-                    .filter(|_| locations.is_none())
                     .and_then(|c| c.prepare(v, query, flag != 0, items.len()));
                 let segment = if locations.is_some() || parts.is_some() {
                     query::LOCATION_SEGMENT
@@ -1787,6 +1937,10 @@ impl Index {
             sections.iter_mut().zip(hints),
             |(part, (hint, location))| {
                 let mut scan = query.scan(part.volume, part.folder);
+                // 只有盘符或文件类型时，绝大部分行会进入同一个等级。
+                if part.volume.mask.is_none() && scan.unfiltered() {
+                    part.ranks[CONTAINS].reserve_exact(part.rows.len());
+                }
                 scan.visit(part.rows, part.offset, hint, location, |i, r, rank| {
                     let position = ((rank as u64) << 48) | (part.base + i as u64);
                     if keep(part.volume, position, r.revision) {
@@ -1803,18 +1957,27 @@ impl Index {
         query: &Query,
         cache: Option<&mut Vec<query::NameCache>>,
         workers: usize,
-        mut out: Vec<T>,
+        out: Vec<T>,
         project: impl Fn(&'a Volume, u64, u64) -> T + Sync,
         keep: impl Fn(T) -> bool + Sync,
     ) -> io::Result<Vec<T>> {
+        self.ranked_candidates(query, cache, workers, out, &project, |v, pos, revision| {
+            keep(project(v, pos, revision))
+        })
+        .map(|(rows, _)| rows)
+    }
+    // 合并时各等级连续。保留每段右边界，首屏精排无需重新执行名称和路径匹配。
+    fn ranked_candidates<'a, T: Copy + Send>(
+        &'a self,
+        query: &Query,
+        cache: Option<&mut Vec<query::NameCache>>,
+        workers: usize,
+        mut out: Vec<T>,
+        project: impl Fn(&'a Volume, u64, u64) -> T + Sync,
+        keep: impl Fn(&'a Volume, u64, u64) -> bool + Sync,
+    ) -> io::Result<(Vec<T>, [usize; RANKS])> {
         out.clear();
-        let sections = self.match_sections(
-            query,
-            cache,
-            workers,
-            MatchPlan::Interactive,
-            |v, pos, revision| keep(project(v, pos, revision)),
-        )?;
+        let sections = self.match_sections(query, cache, workers, MatchPlan::Interactive, keep)?;
         let len: usize = sections
             .iter()
             .flat_map(|p| p.ranks.iter())
@@ -1826,7 +1989,8 @@ impl Index {
         }
         let mut tail = &mut out.spare_capacity_mut()[..len];
         let mut jobs = Vec::new();
-        for rank in 0..RANKS {
+        let mut ends = [0; RANKS];
+        for (rank, end) in ends.iter_mut().enumerate() {
             for part in &sections {
                 let hits = &part.ranks[rank];
                 if hits.is_empty() {
@@ -1842,6 +2006,7 @@ impl Index {
                     dest,
                 ));
             }
+            *end = len - tail.len();
         }
         let lanes = workers.min(len.div_ceil(16_384));
         compute(lanes, jobs.into_iter(), |(v, rows, base, hits, dest)| {
@@ -1851,7 +2016,7 @@ impl Index {
         })?;
         // 不相交的目标切片恰好覆盖 len 行，所有任务成功返回后每一行都已写入。
         unsafe { out.set_len(len) };
-        Ok(out)
+        Ok((out, ends))
     }
 
     // 预览与旧分页只需要有限条路径。并行阶段只匹配名称和索引属性，

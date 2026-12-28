@@ -179,3 +179,78 @@ fn scope_boundaries_and_rename() -> io::Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn scoped_name_cache_respects_scope_and_changed_candidates() -> io::Result<()> {
+    let mut v = Volume {
+        letter: 'D',
+        ..Default::default()
+    };
+    v.put_dir_name(6, 5, "选择");
+    v.put_dir_name(7, 6, "子目录");
+    v.put_dir_name(8, 5, "其他");
+    for (id, parent, name) in [
+        (10, 6, "app.txt"),
+        (11, 7, "A.txt"),
+        (12, 7, "mapple.txt"),
+        (13, 8, "app.exe"),
+    ] {
+        v.put_name(Some(id), parent, name);
+    }
+    let mut index = Index {
+        volumes: vec![v],
+        last: Instant::now(),
+    };
+    let mut cache = Vec::new();
+    let mut check = |index: &Index, word: &str, omit: bool, n: usize| -> io::Result<()> {
+        let mut q = Query::scoped(word, &[r"D:\选择".into()])?;
+        if omit {
+            q.exclude(&[r"D:\选择\子目录".into()])?;
+        }
+        let search = |cached: Option<&mut Vec<query::NameCache>>| {
+            index.filter_candidates(
+                &q,
+                cached,
+                2,
+                Vec::new(),
+                |_, pos, rev| (pos, rev),
+                |_| true,
+            )
+        };
+        let expected = search(None)?;
+        assert_eq!(expected.len(), n, "{word}");
+        assert_eq!(search(Some(&mut cache))?, expected, "{word}");
+        let denied = index.filter_candidates(
+            &q,
+            Some(&mut cache),
+            2,
+            Vec::new(),
+            |_, pos, rev| (pos, rev),
+            |_| false,
+        )?;
+        assert!(denied.is_empty());
+        assert_eq!(search(Some(&mut cache))?, expected, "{word}");
+        Ok(())
+    };
+    // 缩小目录范围后建立的位图也必须覆盖暂时不可见的候选，恢复时重新核验范围。
+    index.volumes[0].apply_scope(&Scope::parse(r"-D:\选择\子目录")?);
+    check(&index, "a", false, 1)?;
+    index.volumes[0].apply_scope(&Scope::default());
+    check(&index, "a", false, 3)?;
+    check(&index, "ap", false, 2)?;
+    check(&index, "ext:txt a", false, 3)?;
+    check(&index, "ext:txt ap", false, 2)?;
+    check(&index, "!a ext:txt", false, 0)?;
+    check(&index, "!ap ext:txt", false, 1)?;
+    check(&index, "app", true, 1)?;
+    check(&index, "app", false, 2)?;
+    index.volumes[0].put_name(Some(11), 7, "apple.txt");
+    check(&index, "app", false, 3)?;
+    // 属性变更不改变文件名。带有旧属性条件的短词结果不能用于排除新命中项。
+    check(&index, "a size:>1kb", false, 0)?;
+    index.volumes[0].catalog.attrs.set(1, (4096, 1));
+    check(&index, "ap size:>1kb", false, 1)?;
+    index.volumes[0].put_dir_name(7, 8, "子目录");
+    check(&index, "app", false, 1)?;
+    Ok(())
+}

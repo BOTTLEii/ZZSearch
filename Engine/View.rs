@@ -433,14 +433,15 @@ impl RankSlots {
             Self::Full(v) => v.get(slot).copied(),
         }
     }
+    fn compact(rank: u32) -> [u8; 3] {
+        let [a, b, c, hi] = rank.to_le_bytes();
+        assert_eq!(hi, 0);
+        [a, b, c]
+    }
     fn set(&mut self, slot: usize, rank: u32) {
         match self {
             Self::Empty => unreachable!(),
-            Self::Compact(v) => {
-                let [a, b, c, hi] = rank.to_le_bytes();
-                assert_eq!(hi, 0);
-                v[slot] = [a, b, c];
-            }
+            Self::Compact(v) => v[slot] = Self::compact(rank),
             Self::Full(v) => v[slot] = rank,
         }
     }
@@ -453,6 +454,37 @@ struct Ties {
     first: Vec<u32>,
 }
 impl Ties {
+    // 数值列已经排序，每一位只与前一行比较。跨块的组也读取相邻值，
+    // 后续再按字补齐组首，稀疏和密集投影仍共用一张表。
+    fn numbers(order: &[(u64, usize)]) -> Self {
+        let n = order.len().div_ceil(64);
+        let mut out = Self {
+            words: vec![0; n],
+            first: vec![0; n],
+        };
+        const CHUNK: usize = ORDER_CHUNK / 64;
+        run_jobs(out.words.chunks_mut(CHUNK).enumerate(), |(block, words)| {
+            for (i, word) in words.iter_mut().enumerate() {
+                let base = (block * CHUNK + i) * 64;
+                let mut mask = 0;
+                for j in base.max(1)..(base + 64).min(order.len()) {
+                    mask |= u64::from(order[j - 1].0 == order[j].0) << (j - base);
+                }
+                *word = mask;
+            }
+        });
+        let mut start = 0;
+        for (i, &word) in out.words.iter().enumerate() {
+            if word & 1 != 0 {
+                out.first[i] = start;
+            }
+            // 全为一时，末项仍属于上一个字末尾的同值组。
+            if word != u64::MAX {
+                start = (i * 64 + 63) as u32 - word.leading_ones();
+            }
+        }
+        out
+    }
     fn push(&mut self, group: std::ops::Range<u32>) {
         let mut pos = group.start as usize + 1;
         let end = group.end as usize;
@@ -518,10 +550,14 @@ impl Ties {
     }
 }
 const MAX_RANK_ADDITIONS: usize = 256;
-// 批量权限变更后会逐项丢弃旧序号。大结果集的数值键比较便宜，允许在核验后
-// 按原行号稳定插回至多 2048 项。名称比较和初次缓存临时属性的上限保持不变。
+// 密集投影可以容纳更多新增项，但反复插回大量缺失项比重建整列更慢。
+// 限制为结果的 1/32，最多两个投影块。小查询仍以直接排序为主。
 fn numeric_additions(count: usize) -> usize {
-    (count / 128).clamp(MAX_RANK_ADDITIONS, 2048)
+    if count >= 4 * SORT_BLOCK {
+        (count / 32).min(2 * ORDER_CHUNK)
+    } else {
+        (count / 128).max(MAX_RANK_ADDITIONS)
+    }
 }
 // 排序键按原始行顺序读取。上一列只排列当前结果，追加的缓存项始终位于末尾。
 #[derive(Clone, Copy)]
@@ -559,6 +595,31 @@ struct SortRanks {
     ties: Ties,
     desc: bool,
 }
+fn directory_priority(parts: &[&str]) -> u8 {
+    let mut priority = 1;
+    for part in parts {
+        if [
+            "Temp",
+            "Cache",
+            "Caches",
+            "node_modules",
+            ".git",
+            "__pycache__",
+        ]
+        .iter()
+        .any(|s| part.eq_ignore_ascii_case(s))
+        {
+            return 2;
+        }
+        if ["Desktop", "Documents", "Downloads", "桌面", "文档", "下载"]
+            .iter()
+            .any(|s| part.eq_ignore_ascii_case(s))
+        {
+            priority = 0;
+        }
+    }
+    priority
+}
 fn name_of(index: &Index, key: Key) -> &str {
     key.get(index)
         .map_or("", |(v, r)| r.node.name.get(&v.names))
@@ -576,15 +637,11 @@ impl SortRanks {
             ];
         }
     }
-    fn group(&mut self, count: usize) -> u32 {
-        let start = self.len as u32;
-        self.len += count;
-        if count > 1 {
-            self.ties.push(start..self.len as u32);
-        }
-        start + 1
-    }
     fn sort_ties(group: &mut [u32], rows: usize) {
+        // 缩小查询范围后，同值组常只多了空位。非零行号仍有序时可直接交给后续压缩。
+        if group.len() >= 16 && group.iter().copied().filter(|&i| i != 0).is_sorted() {
+            return;
+        }
         // 行号从 1 开始且互不重复。仅在大组中按位置标记，限制临时位图的大小。
         if group.len() < 16_384.max(rows / 64) {
             group.sort_unstable();
@@ -614,13 +671,13 @@ impl SortRanks {
         prior: &[u32],
         limit: usize,
         reverse: Option<&dyn Fn(usize) -> bool>,
-        cmp: impl Fn(usize, usize) -> std::cmp::Ordering,
-    ) -> io::Result<Option<Vec<u32>>> {
+        cmp: impl Fn(usize, usize) -> std::cmp::Ordering + Sync,
+    ) -> Option<Vec<u32>> {
         if self.len == 0
             || keys.len().saturating_sub(self.len) > limit
             || self.generation != generations(index)
         {
-            return Ok(None);
+            return None;
         }
         use std::sync::atomic::{AtomicU32, Ordering};
         // 按盘符定位卷，投影时仍逐行复核版本和索引范围。
@@ -628,12 +685,12 @@ impl SortRanks {
         for v in &index.volumes {
             volumes[(v.letter as u8 - b'A') as usize] = Some(v);
         }
-        let slot = |i: usize| {
-            let key = keys[i];
-            let (d, t, n) = key.access();
-            let rank = self.ranks[d][t].get(n)?.checked_sub(1)?;
-            let row = key.checked_row(volumes[d]?)?;
-            ((row.node.name.0 >> 16) < self.end[d] as u64).then_some(rank)
+        let slot = |key: Key, drive: usize, kind: usize| {
+            let rank = self.ranks[drive][kind]
+                .get(key.access().2)?
+                .checked_sub(1)?;
+            let row = key.checked_row(volumes[drive]?)?;
+            (row.node.name.offset() < self.end[drive]).then_some(rank)
         };
         if keys.len() < self.len / 8 && reverse.is_none() {
             // 稀疏结果的高位保存重名组起点，低位保存当前行号。缺失项排到末尾再插回。
@@ -644,7 +701,9 @@ impl SortRanks {
                 |(block, part)| {
                     for (offset, pair) in part.iter_mut().enumerate() {
                         let i = block * ORDER_CHUNK + offset;
-                        let rank = if let Some(rank) = slot(position(prior, i)) {
+                        let key = keys[position(prior, i)];
+                        let (drive, kind, _) = key.access();
+                        let rank = if let Some(rank) = slot(key, drive, kind) {
                             self.ties.start(rank)
                         } else if missing.fetch_add(1, Ordering::Relaxed) < limit {
                             u32::MAX
@@ -657,7 +716,7 @@ impl SortRanks {
             );
             let missing = missing.into_inner();
             if missing > limit {
-                return Ok(None);
+                return None;
             }
             pairs.sort_unstable();
             let added = pairs
@@ -665,7 +724,7 @@ impl SortRanks {
                 .map(|n| n as u32)
                 .collect();
             let order = pairs.into_iter().map(|n| n as u32).collect();
-            return Ok(Some(Self::merge_added(order, added, cmp)));
+            return Some(Self::merge_added(order, added, cmp));
         }
         // 上一列的行号是一个完整排列。先反查显示位置，再按原始顺序读取索引与排序表。
         let inverse: Vec<_> = (0..prior.len()).map(|_| AtomicU32::new(0)).collect();
@@ -687,17 +746,32 @@ impl SortRanks {
             .map(|_| AtomicU32::new(0))
             .collect();
         let added = std::sync::Mutex::new(Vec::new());
-        compute(workers(), (0..keys.len()).step_by(ORDER_CHUNK), |start| {
+        let full = std::sync::atomic::AtomicBool::new(false);
+        run_jobs((0..keys.len()).step_by(ORDER_CHUNK), |start| {
+            if full.load(Ordering::Relaxed) {
+                return;
+            }
             let mut missing = Vec::new();
-            for row in start..keys.len().min(start + ORDER_CHUNK) {
-                let i = display(row);
-                if let Some(rank) = slot(row) {
-                    slots[rank as usize].store(i as u32 + 1, Ordering::Relaxed);
-                } else {
-                    missing.push(i as u32);
-                    if missing.len() > limit {
+            // 连续的同卷文件或目录共用排名表，逐行仍复核槽位版本和索引范围。
+            let mut row = start;
+            let end = keys.len().min(start + ORDER_CHUNK);
+            'groups: while row < end {
+                let head = keys[row];
+                let (drive, kind, _) = head.access();
+                for &key in &keys[row..end] {
+                    if key.drive() != head.drive() || key.folder() != head.folder() {
                         break;
                     }
+                    let i = display(row) as u32;
+                    if let Some(rank) = slot(key, drive, kind) {
+                        slots[rank as usize].store(i + 1, Ordering::Relaxed);
+                    } else {
+                        missing.push(i);
+                        if missing.len() > limit {
+                            break 'groups;
+                        }
+                    }
+                    row += 1;
                 }
             }
             if !missing.is_empty() {
@@ -705,11 +779,14 @@ impl SortRanks {
                 // 多个分块同时超限时，只需多保存一项来触发全量重排。
                 let take = limit + 1 - all.len();
                 all.extend(missing.into_iter().take(take));
+                if all.len() > limit {
+                    full.store(true, Ordering::Relaxed);
+                }
             }
-        })?;
+        });
         let added = added.into_inner().unwrap();
         if added.len() > limit {
-            return Ok(None);
+            return None;
         }
         let mut order: Vec<_> = slots.into_iter().map(AtomicU32::into_inner).collect();
         // 沿用上一列的同值顺序。倒序时先翻转组内，抵消下方整表翻转。
@@ -726,8 +803,7 @@ impl SortRanks {
         }
         let backwards = reverse.is_some();
         let mut spans = vec![(0, 0); blocks.len()];
-        compute(
-            workers(),
+        run_jobs(
             blocks.into_iter().zip(&mut spans),
             |((offset, part), span)| {
                 for range in self.ties.groups(offset, offset + part.len()) {
@@ -746,7 +822,7 @@ impl SortRanks {
                 }
                 *span = (offset, filled);
             },
-        )?;
+        );
         let mut n = 0;
         for (start, count) in spans {
             if start != n && count != 0 {
@@ -755,7 +831,7 @@ impl SortRanks {
             n += count;
         }
         if n + added.len() != keys.len() {
-            return Ok(None);
+            return None;
         }
         order.truncate(n);
         if let Some(unknown) = reverse {
@@ -764,22 +840,28 @@ impl SortRanks {
             let n = order.partition_point(|&i| unknown(i as usize));
             order.rotate_left(n);
         }
-        Ok(Some(Self::merge_added(order, added, cmp)))
+        Some(Self::merge_added(order, added, cmp))
     }
     fn merge_added(
         mut order: Vec<u32>,
-        mut added: Vec<u32>,
-        cmp: impl Fn(usize, usize) -> std::cmp::Ordering,
+        added: Vec<u32>,
+        cmp: impl Fn(usize, usize) -> std::cmp::Ordering + Sync,
     ) -> Vec<u32> {
         if !added.is_empty() {
-            // 少量新增项按排序键和原位置插回，避免一条改名触发全量重排。
+            // 在同一份只读顺序中并行找插入位置，同一个缺口内再按排序键和原位置排序。
+            // 从尾部合并，每段旧数据只搬一次。
             let compare = |&a: &u32, &b: &u32| cmp(a as usize, b as usize).then(a.cmp(&b));
-            added.sort_unstable_by(compare);
+            let mut inserts: Vec<_> = added.into_iter().map(|pos| (0, pos)).collect();
+            run_jobs(inserts.chunks_mut(64), |part| {
+                for (start, pos) in part {
+                    *start = order.partition_point(|i| compare(i, pos).is_lt());
+                }
+            });
+            inserts.sort_unstable_by(|(x, a), (y, b)| x.cmp(y).then_with(|| compare(a, b)));
             let mut n = order.len();
-            let mut to = n + added.len();
+            let mut to = n + inserts.len();
             order.resize(to, 0);
-            for pos in added.into_iter().rev() {
-                let start = order[..n].partition_point(|i| compare(i, &pos).is_lt());
+            for (start, pos) in inserts.into_iter().rev() {
                 to -= n - start;
                 order.copy_within(start..n, to);
                 to -= 1;
@@ -838,7 +920,7 @@ impl SortRanks {
                     let slot = base + i;
                     if slots.get(slot).unwrap_or(0) != 0
                         && row.node.name.len() != 0
-                        && (row.node.name.0 >> 16) < self.end[d] as u64
+                        && row.node.name.offset() < self.end[d]
                     {
                         let key = Key::new(
                             letter,
@@ -857,6 +939,43 @@ impl SortRanks {
             extra.extend(part);
         }
         extra
+    }
+    // 结果大部分仍按卷和类型连续。按连续段选择存储位宽，避免逐行重复判断。
+    fn assign(&mut self, mut keys: &[Key], mut ranks: &[std::sync::atomic::AtomicU32]) {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        fn fill<T>(
+            slots: &mut [T],
+            keys: &[Key],
+            ranks: &[AtomicU32],
+            pack: impl Fn(u32) -> T,
+        ) -> usize {
+            let head = keys[0];
+            for (n, (&key, rank)) in keys.iter().zip(ranks).enumerate() {
+                if key.drive() != head.drive() || key.folder() != head.folder() {
+                    return n;
+                }
+                let rank = rank.load(Ordering::Relaxed);
+                if rank != 0 {
+                    slots[key.access().2] = pack(rank);
+                }
+            }
+            keys.len()
+        }
+        assert_eq!(keys.len(), ranks.len());
+        while let Some(key) = keys.first() {
+            let (d, t, _) = key.access();
+            let n = match &mut self.ranks[d][t] {
+                RankSlots::Empty => {
+                    // 原查询中的整卷已撤下，只能出现没有有效序号的旧行。
+                    assert_eq!(ranks[0].load(Ordering::Relaxed), 0);
+                    1
+                }
+                RankSlots::Full(slots) => fill(slots, keys, ranks, |n| n),
+                RankSlots::Compact(slots) => fill(slots, keys, ranks, RankSlots::compact),
+            };
+            keys = &keys[n..];
+            ranks = &ranks[n..];
+        }
     }
     fn remember_numbers(
         &mut self,
@@ -886,20 +1005,15 @@ impl SortRanks {
                 inverse[pos].store(rank, Ordering::Relaxed);
             }
         });
-        for group in order.chunk_by(|a, b| a.0 == b.0) {
-            self.group(group.len());
-        }
-        for (pos, rank) in inverse.into_iter().map(AtomicU32::into_inner).enumerate() {
-            if rank != 0 {
-                let (d, t, i) = input.key(pos).access();
-                self.ranks[d][t].set(i, rank);
-            }
-        }
+        self.len = order.len();
+        self.ties = Ties::numbers(order);
+        let (keys, extra) = inverse.split_at(input.keys.len());
+        self.assign(input.keys, keys);
+        self.assign(input.extra, extra);
         // 补读值只用于本轮。下次按调用者重新核验这些行，其他行仍可复用排序位置。
         for &i in pending {
             self.forget(input.key(i));
         }
-        self.ties.shrink_to_fit();
     }
     // 长公共前缀可能覆盖数万项，按八字节稳定分组。小组和达到递归上限的组只比较剩余部分。
     fn sort_suffixes<'a>(
@@ -1072,13 +1186,9 @@ impl SortRanks {
                     self.ties.push(group);
                 }
             }
-            for (&key, rank) in keys.iter().chain(extra).zip(inverse) {
-                let rank = rank.into_inner();
-                if rank != 0 {
-                    let (d, t, slot) = key.access();
-                    self.ranks[d][t].set(slot, rank);
-                }
-            }
+            let (visible, tail) = inverse.split_at(keys.len());
+            self.assign(keys, visible);
+            self.assign(extra, tail);
         }
         order
     }
@@ -1163,7 +1273,7 @@ impl NameOrder {
                 let row = &rows[slot];
                 let name = row.node.name;
                 if name.len() == 0
-                    || name.0 >> 16 >= self.ranks.end[d] as u64
+                    || name.offset() >= self.ranks.end[d]
                     || !v.included(*folder, slot, row.node.parent)
                 {
                     continue;
@@ -1196,7 +1306,7 @@ impl NameOrder {
             let row = v.row(slot)?;
             // 拆分或排序前排除已改名、删除及复用的槽位，新记录交给投影时的增量合并。
             let name = row.node.name;
-            (name.len() != 0 && name.0 >> 16 < self.ranks.end[d] as u64)
+            (name.len() != 0 && name.offset() < self.ranks.end[d])
                 .then(|| (Key::new(v.letter as u8, slot, row.revision), v, name))
         };
         let mut keys = Vec::with_capacity(BATCH);
@@ -1256,10 +1366,13 @@ impl Key {
         self.slot & FOLDER != 0
     }
     fn access(self) -> (usize, usize, usize) {
+        Self::access_slot(self.drive(), self.slot)
+    }
+    fn access_slot(drive: u8, slot: u32) -> (usize, usize, usize) {
         (
-            (self.drive() - b'A') as usize,
-            self.folder() as usize,
-            (self.slot & !FOLDER) as usize,
+            (drive - b'A') as usize,
+            usize::from(slot & FOLDER != 0),
+            (slot & !FOLDER) as usize,
         )
     }
 }
@@ -1619,7 +1732,18 @@ fn sort_ranges(values: Vec<u64>) -> Vec<(u64, usize)> {
         .copied()
         .collect();
     sample.sort_unstable();
-    let limits: [u64; 63] = std::array::from_fn(|i| sample[(i + 1) * sample.len() / 64]);
+    let mut limits: [u64; 63] = std::array::from_fn(|i| sample[(i + 1) * sample.len() / 64]);
+    // 重复分位点表示大量相等的键，留出单独区间，每个有序块无需再次比较同值项。
+    for i in (1..limits.len()).rev() {
+        if limits[i] == limits[i - 1] {
+            limits[i] = limits[i].saturating_add(1);
+        }
+    }
+    let singleton = |i: usize| {
+        let start = if i == 0 { 0 } else { limits[i - 1] };
+        // 最后一个区间没有上界，起点为 u64::MAX 时也只容纳一个值。
+        limits.get(i).copied() == start.checked_add(1)
+    };
     // 先分段统计每个区间的行数，再按输入顺序切出互不重叠的写入范围。
     let mut counts = vec![[0usize; 64]; values.len().div_ceil(ORDER_CHUNK)];
     let mut buckets = vec![0u8; values.len()];
@@ -1638,7 +1762,11 @@ fn sort_ranges(values: Vec<u64>) -> Vec<(u64, usize)> {
     );
     let totals: [usize; 64] = std::array::from_fn(|i| counts.iter().map(|h| h[i]).sum());
     // 大部分值落在同一区间时继续用逐字节分桶。
-    if totals.iter().any(|&n| n > values.len() / 3) {
+    if totals
+        .iter()
+        .enumerate()
+        .any(|(i, &n)| n > values.len() / 3 && !singleton(i))
+    {
         return serial(values);
     }
     let mut sorted = vec![(0, 0); values.len()];
@@ -1672,9 +1800,9 @@ fn sort_ranges(values: Vec<u64>) -> Vec<(u64, usize)> {
     drop(buckets);
     let mut parts = Vec::new();
     let mut tail = sorted.as_mut_slice();
-    for total in totals {
+    for (i, total) in totals.into_iter().enumerate() {
         let (part, rest) = tail.split_at_mut(total);
-        if part.len() > 1 {
+        if part.len() > 1 && !singleton(i) {
             parts.push(part);
         }
         tail = rest;
@@ -2241,6 +2369,71 @@ impl View {
         self.incomplete_page = false;
         self.inspection = Default::default();
     }
+    // 精排只改变同等级内的首批顺序。仍由 advance 和 rows 核验权限，不打开额外文件。
+    fn refine_front(&mut self, index: &Index, ends: [usize; RANKS]) {
+        const LIMIT: usize = 256;
+        let leaves = self
+            .recent
+            .iter()
+            .filter_map(|p| p.file_name())
+            .collect::<Vec<_>>();
+        let mut path = String::new();
+        let mut parts = Vec::new();
+        let mut last = None;
+        let mut start = 0;
+        for (rank, end) in ends.into_iter().enumerate() {
+            let end = end.min(LIMIT);
+            self.ordered[start..end].sort_by_cached_key(|key| {
+                let Some((v, row)) = key.get(index) else {
+                    return (usize::MAX, 2, usize::MAX, usize::MAX);
+                };
+                let name = row.node.name.get(&v.names);
+                let parent = (key.drive(), row.node.parent);
+                // 同名的最近访问项仍须比较完整路径，跨卷不复用目录偏好。
+                let check = leaves.contains(&std::ffi::OsStr::new(name));
+                let mut preferred = usize::MAX;
+                let location = if let Some((_, location)) =
+                    last.filter(|&(id, _)| !check && id == parent)
+                {
+                    location
+                } else {
+                    let valid = if check {
+                        v.write_path(row.node.parent, Some(row.node.name), &mut parts, &mut path)
+                    } else {
+                        v.path_parts(row.node.parent, Some(row.node.name), &mut parts)
+                    };
+                    let priority = if valid.is_some() {
+                        if check {
+                            let full = std::path::Path::new(&path);
+                            preferred = self
+                                .recent
+                                .iter()
+                                .position(|p| p == full)
+                                .unwrap_or(usize::MAX);
+                        }
+                        directory_priority(&parts[1..])
+                    } else {
+                        1
+                    };
+                    last = Some((parent, priority));
+                    priority
+                };
+                let gap = if rank >= NEAR {
+                    let marks =
+                        self.compiled
+                            .highlights(v, &row.node, key.access().2, key.folder());
+                    marks.windows(2).map(|w| w[1][0] - w[0][1]).sum()
+                } else {
+                    0
+                };
+                (preferred, location, gap, name.chars().count())
+            });
+            start = end;
+            if start == LIMIT {
+                break;
+            }
+        }
+    }
     fn begin_current(&mut self, index: &Index) -> io::Result<Vec<Key>> {
         self.waiting_drives = 0;
         self.stamp = stamp(index);
@@ -2305,24 +2498,26 @@ impl View {
             states, letters, ..
         } = &mut *guard;
         self.compiled.exclude(&self.excluded)?;
-        self.ordered = index.filter_candidates(
+        let (ordered, ends) = index.ranked_candidates(
             &self.compiled,
             Some(letters),
             workers(),
             buffer,
             |volume, position, revision| Key::new(volume.letter as u8, position as u32, revision),
-            |key| {
-                let (drive, kind, i) = key.access();
+            |v, position, revision| {
                 // 首次查询或强制刷新后没有可复用记录，不逐行触碰空权限表。
                 if empty || self.compiled.1.active() {
                     return true;
                 }
+                // 直接按卷、类型和槽位读权限，待复核或写入最终列表时再打包版本号。
+                let slot = position as u32;
+                let (drive, kind, i) = Key::access_slot(v.letter as u8, slot);
                 let state = states[drive][kind].get(i);
-                if state >> 1 != key.revision() {
+                if state >> 1 != revision {
                     if !overflow.load(Ordering::Relaxed) {
                         let mut keys = pending.lock().unwrap();
                         if keys.len() < CheckBatch::SPARSE {
-                            keys.push(key);
+                            keys.push(Key::new(v.letter as u8, slot, revision));
                         } else {
                             overflow.store(true, Ordering::Relaxed);
                         }
@@ -2333,63 +2528,10 @@ impl View {
                 true
             },
         )?;
-        // 精排只改变同等级内的首批顺序。仍由 advance 和 rows 核验权限，不打开额外文件。
+        drop(guard);
+        self.ordered = ordered;
         if self.compiled.has_name_terms() || !self.recent.is_empty() {
-            let end = self.ordered.len().min(256);
-            self.ordered[..end].sort_by_cached_key(|key| {
-                let Some((v, row)) = key.get(index) else {
-                    return (usize::MAX, usize::MAX, 2, usize::MAX, usize::MAX);
-                };
-                let name = row.node.name.get(&v.names);
-                let rank = self
-                    .compiled
-                    .scan(v, key.folder())
-                    .rank(&row.node, key.access().2)
-                    .unwrap_or(CONTAINS);
-                let path = key.path(index);
-                let preferred = path
-                    .as_ref()
-                    .and_then(|p| self.recent.iter().position(|x| x == p))
-                    .unwrap_or(usize::MAX);
-                let mut location = 1;
-                if let Some(parent) = path
-                    .as_ref()
-                    .and_then(|p| p.parent())
-                    .and_then(|p| p.to_str())
-                {
-                    for part in parent.split('\\') {
-                        if [
-                            "Temp",
-                            "Cache",
-                            "Caches",
-                            "node_modules",
-                            ".git",
-                            "__pycache__",
-                        ]
-                        .iter()
-                        .any(|s| part.eq_ignore_ascii_case(s))
-                        {
-                            location = 2;
-                            break;
-                        }
-                        if ["Desktop", "Documents", "Downloads", "桌面", "文档", "下载"]
-                            .iter()
-                            .any(|s| part.eq_ignore_ascii_case(s))
-                        {
-                            location = 0;
-                        }
-                    }
-                }
-                let gap = if rank >= NEAR {
-                    let marks =
-                        self.compiled
-                            .highlights(v, &row.node, key.access().2, key.folder());
-                    marks.windows(2).map(|w| w[1][0] - w[0][1]).sum()
-                } else {
-                    0
-                };
-                (rank, preferred, location, gap, name.chars().count())
-            });
+            self.refine_front(index, ends);
         }
         if self.compiled.1.active() || overflow.into_inner() {
             return Ok(Vec::new());
@@ -3038,19 +3180,27 @@ impl View {
                 .volumes
                 .iter()
                 .all(|v| (v.cursor.is_some() || v.scan_access != 0) && v.catalog.complete);
+        let projectable = (4096..u32::MAX as usize).contains(&keys.len());
+        let folders = bytes && projectable && keys.iter().all(|k| k.folder());
         let cache = current && SortRanks::worthwhile(index, keys.len());
         let rights = self.rights.borrow();
         let column = &rights.numbers[column_index];
         // 小结果可直接排已有整数序号，不为它另建整卷排序表。
         let sparse = column.desc == desc && keys.len() >= 4096 && keys.len() < column.len / 8;
-        if cache || (current && sparse) {
+        if folders || cache || (current && sparse) {
             // 二分插回少量缺失项时，同一行可能被比较多次。只在本次排序内复用调用者的核验结果。
-            let reads = RefCell::new(HashMap::new());
-            let failure = std::cell::Cell::new(None);
+            let reads = std::sync::Mutex::new((HashMap::new(), None));
+            let access = &*rights;
             let number = |i| {
                 let key = keys[position(&self.positions, i)];
-                indexed(&rights, key).unwrap_or_else(|| {
-                    *reads.borrow_mut().entry(i).or_insert_with(|| {
+                indexed(access, key).unwrap_or_else(|| {
+                    // 通常直接读内存。只有需要补读时才持锁模拟调用者，并限制串行 I/O。
+                    let mut cached = reads.lock().unwrap();
+                    let (values, failure) = &mut *cached;
+                    if values.len() > MAX_RANK_ADDITIONS {
+                        return values.get(&i).copied().unwrap_or(u64::MAX);
+                    }
+                    *values.entry(i).or_insert_with(|| {
                         let user = pipe.ok_or_else(invalid).and_then(Caller::enter);
                         match user {
                             Ok(_caller) => key
@@ -3058,7 +3208,7 @@ impl View {
                                 .and_then(|p| inspect(&p))
                                 .map_or(u64::MAX, rank),
                             Err(e) => {
-                                failure.set(Some(e));
+                                *failure = Some(e);
                                 u64::MAX
                             }
                         }
@@ -3067,37 +3217,48 @@ impl View {
             };
             let unknown = |i| number(i) == u64::MAX;
             let reverse = (column.desc != desc).then_some(&unknown as &dyn Fn(usize) -> bool);
-            if let Some(mut positions) = column.project(
-                index,
-                keys,
-                &self.positions,
-                numeric_additions(keys.len()),
-                reverse,
-                |a, b| number(a).cmp(&number(b)),
-            )? {
-                if let Some(e) = failure.take() {
-                    return Err(e);
-                }
-                refresh_order(
-                    pipe,
+            let projected = if folders {
+                // 目录的索引大小均为未知，保留当前显示顺序，仍按调用者身份复核首屏。
+                Some((0..keys.len() as u32).collect())
+            } else {
+                column.project(
                     index,
-                    |i| keys[position(&self.positions, i)],
-                    &mut self.metadata,
-                    &mut positions,
-                    |i| (number(i as usize), i as usize),
-                    rank,
-                )?;
-                if let Some(e) = failure.take() {
+                    keys,
+                    &self.positions,
+                    numeric_additions(keys.len()),
+                    reverse,
+                    |a, b| number(a).cmp(&number(b)),
+                )
+            };
+            let complete = || -> io::Result<bool> {
+                let mut cached = reads.lock().unwrap();
+                if let Some(e) = cached.1.take() {
                     return Err(e);
                 }
-                drop(rights);
-                self.apply_positions(positions);
-                return Ok(());
+                Ok(cached.0.len() <= MAX_RANK_ADDITIONS)
+            };
+            // 超过临时补读预算时丢弃整个投影，交给下方分批并行核验。
+            if let Some(mut positions) = projected {
+                if complete()? {
+                    refresh_order(
+                        pipe,
+                        index,
+                        |i| keys[position(&self.positions, i)],
+                        &mut self.metadata,
+                        &mut positions,
+                        |i| (number(i as usize), i as usize),
+                        rank,
+                    )?;
+                    if complete()? {
+                        drop(rights);
+                        self.apply_positions(positions);
+                        return Ok(());
+                    }
+                }
             }
         }
         drop(rights);
         // 首次按数值排序也只保留行号，切换列时以当前显示顺序决定同值项先后。
-        let projectable = (4096..u32::MAX as usize).contains(&keys.len());
         if !projectable {
             self.materialize();
         }
@@ -3194,8 +3355,9 @@ impl View {
             return Some(std::borrow::Cow::Borrowed(""));
         }
         let name = row.node.name;
-        let s = name.get(&v.names).rsplit_once('.').map_or("", |(_, s)| s);
-        Some(if name.0 & 0x8000 == 0 || s.is_ascii() {
+        let s = name.get(&v.names);
+        let s = memchr::memrchr(b'.', s.as_bytes()).map_or("", |i| &s[i + 1..]);
+        Some(if !name.needs_fold() || s.is_ascii() {
             std::borrow::Cow::Borrowed(s)
         } else {
             std::borrow::Cow::Owned(s.chars().flat_map(char::to_lowercase).collect())
@@ -3266,7 +3428,7 @@ impl View {
                 }
                 let name = row.name.get(&v.names);
                 let start = pool.len();
-                if row.name.0 & 0x8000 == 0 {
+                if !row.name.needs_fold() {
                     pool.push_str(name);
                     pool[start..].make_ascii_lowercase();
                 } else {
@@ -3309,8 +3471,7 @@ impl View {
                     let dir = &dirs[child];
                     let full = &pool[dir.label.clone()];
                     children.push((&full[..full.len() - 1], false, depth + 1, child));
-                    // 与 write_path 为末级文件名预留的深度一致。
-                    if dir.child != root && depth + 1 < 16384 {
+                    if dir.child != root && depth + 1 < PARENT_LIMIT {
                         children.push((full, true, depth + 1, child));
                     }
                     child = dir.sibling;
@@ -3337,26 +3498,62 @@ impl View {
             total += 1 + v.folders.len();
         }
         let (keys, positions) = (&self.ordered, &self.positions);
+        let ready = volumes.map(|v| v.and_then(|v| v.location_changes.get()?.folder_order.get()));
+        // 目录变化会使整卷序号失效。稀疏结果只要求命中卷的序号就绪。
+        let sparse = keys.len() < total / 4 && total <= u32::MAX as usize;
+        let cached = volumes
+            .iter()
+            .enumerate()
+            .all(|(d, v)| v.is_none() || ready[d].is_some())
+            || (sparse && keys.iter().all(|k| ready[k.access().0].is_some()));
         let mut groups = vec![0; keys.len()];
         for_blocks(&mut groups, |start, block| {
             for (n, group) in block.iter_mut().enumerate() {
                 let key = keys[start + n];
-                let Some((v, row)) = key.get(index) else {
+                let d = key.access().0;
+                let Some(v) = volumes[d] else {
                     continue;
                 };
-                let base = offsets[key.access().0];
+                let Some(row) = key.checked_row(v) else {
+                    continue;
+                };
+                let base = offsets[d];
                 let parent = row.node.parent;
                 *group = if parent & 0xffff_ffff_ffff == 5 {
                     base
+                } else if let Some(&slot) = v.dirs.get(&parent) {
+                    if cached {
+                        let rank = ready[d].unwrap()[slot];
+                        if rank == 0 {
+                            1
+                        } else {
+                            base + rank as usize
+                        }
+                    } else {
+                        base + slot + 1
+                    }
                 } else {
-                    v.dirs.get(&parent).map_or(1, |&slot| base + slot + 1)
+                    1
                 };
             }
         });
         let groups = display_values(groups, positions);
+        // 稀疏命中且已有目录序号时，按序号和当前行号排序，不再分配整卷目录表。
+        if cached && sparse {
+            let mut pairs: Vec<_> = groups
+                .into_iter()
+                .enumerate()
+                .map(|(i, n)| ((n as u64) << 32) | (i as u64))
+                .collect();
+            pairs.sort_unstable();
+            return pairs.into_iter().map(|n| n as u32).collect();
+        }
         let mut counts = vec![0; total];
         for &id in &groups {
             counts[id] += 1;
+        }
+        if cached {
+            return Self::group_folders(groups, counts, |id| id);
         }
         let mut ranks: Vec<_> = (0..total).collect();
         let mut jobs = Vec::new();
@@ -3396,15 +3593,22 @@ impl View {
         for (n, &id) in counts.into_iter().zip(&ranks) {
             next[id] += n;
         }
+        Self::group_folders(groups, next, |id| ranks[id])
+    }
+    fn group_folders(
+        groups: Vec<usize>,
+        mut next: Vec<usize>,
+        rank: impl Fn(usize) -> usize,
+    ) -> Vec<u32> {
         let mut offset = 0;
         for n in &mut next {
             let count = *n;
             *n = offset;
             offset += count;
         }
-        let mut sorted = vec![0; self.ordered.len()];
+        let mut sorted = vec![0; groups.len()];
         for (i, id) in groups.into_iter().enumerate() {
-            let dest = &mut next[ranks[id]];
+            let dest = &mut next[rank(id)];
             sorted[*dest] = i as u32;
             *dest += 1;
         }
@@ -3505,7 +3709,7 @@ impl View {
             let mut cached = None;
             if let Some(order) = prepared {
                 if let Some(names) = order.ready() {
-                    cached = project(names)?;
+                    cached = project(names);
                     // 变动超过增量合并上限时，释放陈旧的全局表。当前查询走原有排序，空闲时补建。
                     if cached.is_none() && names.generation == generations(index) {
                         order.ranks = SortRanks::default();
@@ -3513,7 +3717,7 @@ impl View {
                 }
             }
             if cached.is_none() {
-                cached = project(&self.rights.borrow().names)?;
+                cached = project(&self.rights.borrow().names);
             }
             let order = cached.unwrap_or_else(|| {
                 self.rights
@@ -4519,10 +4723,33 @@ mod tests {
         view.matched = view.ordered.len();
         view.positions = (0..view.matched as u32).rev().collect();
         let mut expected: Vec<_> = view.ordered.iter().copied().rev().collect();
-        for pass in 0..3 {
+        for pass in 0..4 {
             if pass == 1 {
                 index.volumes[1].put_dir_name(21, 5, "Moved");
             } else if pass == 2 {
+                // C 盘序号已就绪，D 盘只有部分目录。单盘稀疏结果也要保留同值次序。
+                let mut few = View::new(1, 2, "few".into());
+                few.ordered = view
+                    .ordered
+                    .iter()
+                    .copied()
+                    .filter(|k| k.drive() == b'C')
+                    .take(128)
+                    .collect();
+                few.positions = (0..few.ordered.len() as u32).rev().collect();
+                let mut sorted: Vec<_> = few.ordered.iter().rev().copied().collect();
+                reference_text_order(&index, &mut sorted, "Folder", false);
+                few.apply_text_order(&index, few.folder_order(&index), false);
+                assert!((0..few.ordered.len())
+                    .map(|i| few.ordered[position(&few.positions, i)])
+                    .eq(sorted));
+                // 再验证所有卷都有完整序号时的跨盘排序。
+                let d = &index.volumes[0];
+                d.location_changes
+                    .get_or_init(Default::default)
+                    .folder_order
+                    .get_or_init(|| View::folder_ranks(d, None));
+            } else if pass == 3 {
                 expected.truncate(128);
                 view.materialize();
                 view.ordered.truncate(128);
@@ -4548,7 +4775,53 @@ mod tests {
         Ok(())
     }
     #[test]
-    fn partial_numeric_ranks_reinsert_fresh_values_and_keep_ties() -> io::Result<()> {
+    fn folder_sizes_keep_the_last_order_including_stale_rows() -> io::Result<()> {
+        let mut index = fixture();
+        let v = &mut index.volumes[0];
+        v.catalog.complete = true;
+        v.catalog.attrs.set(0, (0, 100));
+        let file = Key::new(b'C', 0, v.rows[0].revision);
+        for i in 0..4097 {
+            v.put_dir_name(100 + i, 5, "dir");
+        }
+        let mut view = View::new(1, 2, "folder".into());
+        view.ordered = v
+            .folders
+            .iter()
+            .enumerate()
+            .map(|(i, row)| Key::new(b'C', FOLDER | i as u32, row.revision))
+            .collect();
+        v.folders[5].revision = new_revision();
+        view.stamp = stamp(&index);
+        view.matched = view.ordered.len();
+        let previous: Vec<_> = (0..view.matched as u32).rev().collect();
+        view.positions = previous.clone();
+        view.metadata.insert(
+            view.ordered[5].revision(),
+            Metadata {
+                at: Instant::now(),
+                size: 12,
+                modified: 100,
+            },
+        );
+        for desc in [true, false] {
+            view.sort(None, &index, "Bytes", desc, None)?;
+            assert_eq!(view.positions, previous);
+            assert!(view.metadata.is_empty());
+        }
+        // 混入一个空文件后，两个方向都应让已知大小排在所有目录之前。
+        view.ordered[0] = file;
+        let mut expected = previous;
+        expected.rotate_right(1);
+        for desc in [false, true] {
+            view.sort(None, &index, "Bytes", desc, None)?;
+            assert_eq!(view.positions, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn partial_numeric_ranks_reinsert_fresh_values_and_keep_ties() {
         let index = fixture();
         let keys: Vec<_> = index.volumes[0]
             .rows
@@ -4570,13 +4843,86 @@ mod tests {
                 numeric_additions(keys.len()),
                 None,
                 |a, b| values[a].cmp(&values[b]),
-            )?;
+            );
             assert_eq!(result.unwrap(), expected);
         }
-        Ok(())
     }
     #[test]
-    fn bulk_numeric_reinsert_preserves_ties_and_falls_back_above_limit() -> io::Result<()> {
+    fn projection_switches_volumes_and_types_and_rechecks_stale_slots() {
+        let mut index = fixture();
+        let mut other = fixture().volumes.remove(0);
+        other.letter = 'D';
+        index.volumes.push(other);
+        for v in &mut index.volumes {
+            v.put_dir_name(20, 5, "folder");
+        }
+        let mut keys = Vec::new();
+        for slot in [0, FOLDER, 1, 2] {
+            for v in &index.volumes {
+                keys.push(Key::new(
+                    v.letter as u8,
+                    slot,
+                    v.row(slot).unwrap().revision,
+                ));
+            }
+        }
+        let mut values = vec![6, 1, 4, 2, 4, 1, 3, 4];
+        let mut order: Vec<_> = values.iter().copied().zip(0..).collect();
+        order.sort_unstable();
+        let mut ranks = SortRanks::default();
+        ranks.remember_numbers(&index, SortRows::plain(&keys), &order, &[], false, false);
+        // 同一次投影交替读取三字节、四字节和已撤下卷的空表。
+        let mut full = RankSlots::new(4, 1 << 24);
+        for i in 0..4 {
+            full.set(i, ranks.ranks[3][0].get(i).unwrap());
+        }
+        ranks.ranks[3][0] = full;
+        index.volumes[0].rows[0].attributes_changed();
+        values[0] = 1;
+        keys.push(Key::new(b'Z', 0, 1));
+        values.push(3);
+        let prior = [2, 6, 8, 1, 7, 3, 5, 4, 0];
+        let value = |i: usize| values[prior[i] as usize];
+        let cmp = |a, b| value(a).cmp(&value(b));
+        assert!(ranks.project(&index, &keys, &prior, 1, None, cmp).is_none());
+        let mut expected: Vec<_> = (0..keys.len() as u32).collect();
+        expected.sort_by_key(|&i| value(i as usize));
+        assert_eq!(
+            ranks.project(&index, &keys, &prior, 2, None, cmp),
+            Some(expected)
+        );
+    }
+    #[test]
+    fn parallel_insertions_share_gaps_and_preserve_display_order() {
+        // 同一缺口内有不同键，同一键分散在多个工作块，未知值始终排在最后。
+        let n = 8192u32;
+        let values: Vec<_> = (0..n)
+            .map(|i| if i % 11 == 0 { u32::MAX } else { (i * 17) % 31 })
+            .collect();
+        for desc in [false, true] {
+            let key = |i: u32| {
+                let x = values[i as usize];
+                if desc && x != u32::MAX {
+                    !x - 1
+                } else {
+                    x
+                }
+            };
+            let mut expected: Vec<_> = (0..n).collect();
+            expected.sort_by_key(|&i| key(i));
+            for stride in [1, 2, 31, 101] {
+                let (mut missing, order): (Vec<_>, Vec<_>) =
+                    expected.iter().copied().partition(|i| i % stride == 0);
+                missing.reverse();
+                let actual = SortRanks::merge_added(order, missing, |a, b| {
+                    key(a as u32).cmp(&key(b as u32))
+                });
+                assert_eq!(actual, expected, "{desc} {stride}");
+            }
+        }
+    }
+    #[test]
+    fn bulk_numeric_reinsert_preserves_ties_and_falls_back_above_limit() {
         let mut index = fixture();
         let v = &mut index.volumes[0];
         for i in 0..131_072 {
@@ -4604,16 +4950,13 @@ mod tests {
         expected.sort_by_key(|&i| values[i as usize]);
         let cmp = |a: usize, b: usize| values[a].cmp(&values[b]);
         assert_eq!(
-            ranks
-                .project(&index, &keys, &[], limit, None, cmp)?
-                .unwrap(),
+            ranks.project(&index, &keys, &[], limit, None, cmp).unwrap(),
             expected
         );
         ranks.forget(keys[1]);
         assert!(ranks
-            .project(&index, &keys, &[], limit, None, cmp)?
+            .project(&index, &keys, &[], limit, None, cmp)
             .is_none());
-        Ok(())
     }
     #[test]
     fn scan_access_requires_continuous_notifications_and_matching_revisions() -> io::Result<()> {
@@ -4680,6 +5023,25 @@ mod tests {
             assert_eq!(slots.get(1), Some(max));
             assert_eq!(slots.get(2), Some(0));
             assert_eq!(slots.get(3), None);
+            let mut table = SortRanks::default();
+            table.ranks[2][0] = slots;
+            table.ranks[2][1] = RankSlots::new(1, max as usize);
+            table.ranks[3][0] = RankSlots::new(2, max as usize);
+            let keys = [
+                Key::new(b'C', 2, 1),
+                Key::new(b'C', 0, 2),
+                Key::new(b'C', FOLDER, 3),
+                Key::new(b'D', 1, 4),
+                Key::new(b'F', 9, 5),
+                Key::new(b'C', 1, 6),
+            ];
+            let values = [max, 4, 3, 2, 0, 1].map(std::sync::atomic::AtomicU32::new);
+            table.assign(&keys, &values);
+            assert_eq!(table.ranks[2][0].get(2), Some(max));
+            assert_eq!(table.ranks[2][0].get(0), Some(4));
+            assert_eq!(table.ranks[2][1].get(0), Some(3));
+            assert_eq!(table.ranks[3][0].get(1), Some(2));
+            assert_eq!(table.ranks[2][0].get(1), Some(1));
         }
     }
     #[test]
@@ -5036,6 +5398,14 @@ mod tests {
         for g in &groups {
             ties.push(g.start as u32..g.end as u32);
         }
+        let mut order: Vec<_> = (0..33_000).map(|i| (i as u64, i)).collect();
+        for g in &groups {
+            for pair in &mut order[g.clone()] {
+                pair.0 = g.start as u64;
+            }
+        }
+        let numeric = Ties::numbers(&order);
+        assert_eq!(numeric.groups(0, order.len()).collect::<Vec<_>>(), groups);
         let mut actual = Vec::new();
         let mut offset = 0;
         while offset < 33_000 {
@@ -5050,10 +5420,11 @@ mod tests {
                 .find(|g| g.contains(&rank))
                 .map_or(rank, |g| g.start);
             assert_eq!(ties.start(rank as u32), start as u32);
+            assert_eq!(numeric.start(rank as u32), start as u32);
         }
     }
     #[test]
-    fn name_blocks_keep_global_ranks_and_ties() -> io::Result<()> {
+    fn name_blocks_keep_global_ranks_and_ties() {
         let mut index = fixture();
         let v = &mut index.volumes[0];
         for (i, name) in ["Aa", "AA", "ß", "İ", "İ", "中文", "中文"]
@@ -5086,9 +5457,8 @@ mod tests {
             MAX_RANK_ADDITIONS,
             None,
             |_, _| unreachable!(),
-        )?;
+        );
         assert_eq!(order.unwrap(), [2, 5, 3, 6, 1, 0, 4]);
-        Ok(())
     }
     #[test]
     fn name_sort_keeps_ties_after_rename_and_compaction() {
@@ -5247,7 +5617,7 @@ mod tests {
         Ok(())
     }
     #[test]
-    fn sparse_and_dense_order_keep_display_positions_at_addition_limit() -> io::Result<()> {
+    fn sparse_and_dense_order_keep_display_positions_at_addition_limit() {
         let mut index = fixture();
         let v = &mut index.volumes[0];
         for i in 0..136_000 {
@@ -5277,7 +5647,7 @@ mod tests {
                 let actual =
                     ranks.project(&index, keys, &prior, MAX_RANK_ADDITIONS, None, |a, b| {
                         name(a).cmp(name(b))
-                    })?;
+                    });
                 if missing > MAX_RANK_ADDITIONS {
                     assert!(actual.is_none());
                 } else {
@@ -5287,7 +5657,6 @@ mod tests {
                 }
             }
         }
-        Ok(())
     }
     #[test]
     fn large_numeric_sort_matches_stable_order() {
@@ -5329,6 +5698,22 @@ mod tests {
         }
         let equal = sort_ranges(vec![u64::MAX; 140_000]);
         assert!(equal.iter().enumerate().all(|(i, p)| i == p.1));
+    }
+    #[test]
+    fn repeated_pivots_keep_stable_order_at_numeric_boundaries() {
+        for common in [0, 1, 913, u64::MAX - 1, u64::MAX] {
+            let values: Vec<_> = (0..65_537u64)
+                .map(|i| match i % 97 {
+                    1 => common.saturating_sub(1),
+                    2 => common.saturating_add(1),
+                    3 => i.wrapping_mul(0x9e3779b97f4a7c15),
+                    _ => common,
+                })
+                .collect();
+            let mut expected: Vec<_> = values.iter().enumerate().map(|(i, &n)| (n, i)).collect();
+            expected.sort_by_key(|p| p.0);
+            assert_eq!(sort_ranges(values), expected);
+        }
     }
     #[test]
     fn supplemental_attributes_allocate_only_touched_blocks() {
@@ -5573,6 +5958,64 @@ mod tests {
             view.ordered.iter().map(|k| k.slot).collect::<Vec<_>>(),
             [1, 2, 6, 0]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn relevance_preserves_ranks_and_stops_at_the_first_batch() -> io::Result<()> {
+        let mut index = fixture();
+        let v = &mut index.volumes[0];
+        let base = v.rows.len() as u32;
+        for n in 0..257 {
+            v.put_name(None, 5, &format!("badge-{n:03}.txt"));
+        }
+        for name in ["badge.dat", "badge", "badge.EXE"] {
+            v.put_name(None, 5, name);
+        }
+        let mut view = View::new(1, 2, "front".into());
+        // 前三个位置留给精确和同名文件。两条最近访问记录分别落在精排边界两侧。
+        view.recent = vec![r"C:\badge-253.txt".into(), r"C:\badge-252.txt".into()];
+        let expected = [258, 259, 257, 252]
+            .into_iter()
+            .chain(0..252)
+            .chain(253..257)
+            .collect::<Vec<_>>();
+        for round in 1..=2 {
+            view.begin(&index, "badge", round, false)?;
+            let positions = view
+                .ordered
+                .iter()
+                .map(|key| key.slot - base)
+                .collect::<Vec<_>>();
+            assert_eq!(positions, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn relevance_checks_volume_and_full_recent_path() -> io::Result<()> {
+        let mut index = fixture();
+        index.volumes.push(Volume {
+            letter: 'D',
+            cursor: Some((4, 5)),
+            ..Default::default()
+        });
+        for (v, dir) in index.volumes.iter_mut().zip(["Cache", "Documents"]) {
+            v.put_dir_name(20, 5, dir);
+            v.put_name(Some(31), 20, "shared-note.txt");
+        }
+        let mut view = View::new(1, 2, "front".into());
+        // 同一父编号在两个卷上分别对应缓存和文档目录。只有最近访问的完整路径能改变优先级。
+        for (paths, first) in [
+            (vec![], b'D'),
+            (vec![r"C:\Documents\shared-note.txt"], b'D'),
+            (vec![r"C:\Cache\shared-note.txt"], b'C'),
+        ] {
+            view.recent = paths.into_iter().map(PathBuf::from).collect();
+            view.begin(&index, "shared-note", 1, false)?;
+            assert_eq!(view.ordered.len(), 2);
+            assert_eq!(view.ordered[0].drive(), first);
+        }
         Ok(())
     }
 

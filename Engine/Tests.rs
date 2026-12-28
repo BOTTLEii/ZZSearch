@@ -1845,6 +1845,20 @@ fn literal_offsets_match_scalar_search_at_block_edges() {
 }
 
 #[test]
+fn packed_name_flags_and_offsets_are_independent() {
+    let mut pool = String::new();
+    let longest = "a".repeat(Name::MAX);
+    for text in ["", "A", "中", "É", "İ", "K", "🗂", &longest, "a.文"] {
+        let start = pool.len();
+        let n = Name::push(&mut pool, text);
+        assert_eq!(n.range(), start..pool.len());
+        assert_eq!(n.get(&pool), text);
+        assert_eq!(n.is_ascii(), text.is_ascii());
+        assert_eq!(n.needs_fold(), matches!(text, "É" | "İ" | "K"));
+    }
+}
+
+#[test]
 fn compact_names_preserve_case_and_match_order() -> io::Result<()> {
     let mut v = Volume {
         letter: 'C',
