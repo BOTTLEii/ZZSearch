@@ -386,10 +386,6 @@ impl OutputNames {
     }
 }
 
-fn convert(input: &Path, options: &Options) -> Result<Success> {
-    OutputNames::default().finish(prepare(input, options)?)
-}
-
 fn prepare(input: &Path, options: &Options) -> Result<Prepared> {
     // 隔离第三方解析器的异常，避免单个损坏文件中断整个批次。
     std::panic::catch_unwind(|| convert_one(input, options))
@@ -619,26 +615,75 @@ fn destination(
     Err("同名文件过多".into())
 }
 
-// 每行提交单个文件或一组合并输入，等到结果后再发下一项。关闭输入即可停止批次。
+fn worker_options(args: Vec<String>) -> Result<Options> {
+    let prefetch = args.first().is_some_and(|s| s == "--prefetch");
+    let mut options = parse(&args[usize::from(prefetch)..], false)?;
+    if prefetch {
+        if options.merge || options.inputs.len() > 4 {
+            return Err("预取只支持至多四个独立文件".into());
+        }
+        options.jobs = options.inputs.len();
+    } else if !options.merge && options.inputs.len() != 1 {
+        return Err("每次只接受一个文件或一组合并输入".into());
+    }
+    Ok(options)
+}
+
+// 窗口逐项确认输出。首项完成就发送进度，不等待整组中最慢的文件。
 fn worker(input: impl BufRead, mut output: impl Write) -> io::Result<()> {
-    for line in input.lines() {
-        let line = line?;
-        let result = (|| -> Result<Success> {
-            let args: Vec<String> = serde_json::from_str(&line)?;
-            let options = parse(&args, false)?;
-            if !options.merge && options.inputs.len() != 1 {
-                return Err("每次只接受一个文件或一组合并输入".into());
-            }
-            convert(&options.inputs[0], &options)
-        })();
-        let reply = match result {
+    let mut send = |result: Result<Success>, queued: usize| {
+        let mut reply = match result {
             Ok(item) => {
                 json!({"output":item.outputs[0],"outputs":item.outputs,"notice":item.notice})
             }
             Err(err) => json!({"error":err.to_string()}),
         };
+        if queued > 0 {
+            reply["queued"] = json!(queued);
+        }
         writeln!(output, "{reply}")?;
-        output.flush()?;
+        output.flush()
+    };
+    let mut requests = input
+        .lines()
+        .map(|line| line.map(|s| serde_json::from_str::<Vec<String>>(&s)))
+        .peekable();
+    // 面板每批启动一个工作进程。跨预取组沿用候选编号，避免重复扫描已经发布的同名文件。
+    let mut names = OutputNames::default();
+    while let Some(request) = requests.next() {
+        let options = match request?.map_err(Into::into).and_then(worker_options) {
+            Ok(options) => options,
+            Err(err) => {
+                send(Err(err), 0)?;
+                continue;
+            }
+        };
+        // 复杂格式和探测失败时只处理当前文件，后续项由窗口重新提交。
+        let count = if options.merge {
+            1
+        } else {
+            batch_len(&options.inputs, &options)
+        };
+        let mut left = count;
+        let mut status = Ok(());
+        prepare_group(&options.inputs[..count], &options, |_, item| {
+            if left == 0 || status.is_err() {
+                return;
+            }
+            // 关闭输入或改发新请求即放弃本组剩余临时文件，新请求留给外层处理。
+            if left != count
+                && requests
+                    .next_if(|r| matches!(r, Ok(Ok(args)) if args.as_slice() == ["--next"]))
+                    .is_none()
+            {
+                left = 0;
+                names = OutputNames::default();
+                return;
+            }
+            left -= 1;
+            status = send(item.and_then(|item| names.finish(item)), left);
+        });
+        status?;
     }
     Ok(())
 }
@@ -697,6 +742,40 @@ fn batch_len(inputs: &[PathBuf], options: &Options) -> usize {
     count.max(1)
 }
 
+fn prepare_group(
+    group: &[PathBuf],
+    options: &Options,
+    mut finish: impl FnMut(&Path, Result<Prepared>),
+) {
+    if group.len() == 1 {
+        finish(&group[0], prepare(&group[0], options));
+        return;
+    }
+    std::thread::scope(|scope| {
+        // 主线程参与转换。跨线程只带回临时文件和错误文本。
+        let tasks: Vec<_> = group[1..]
+            .iter()
+            .map(|input| {
+                std::thread::Builder::new().spawn_scoped(scope, move || {
+                    prepare(input, options).map_err(|e| e.to_string())
+                })
+            })
+            .collect();
+        finish(&group[0], prepare(&group[0], options));
+        for (input, task) in group[1..].iter().zip(tasks) {
+            let result = match task {
+                Ok(handle) => match handle.join() {
+                    Ok(result) => result.map_err(Into::into),
+                    Err(_) => Err("转换线程异常".into()),
+                },
+                // 线程资源不足时在主线程继续。
+                Err(_) => prepare(input, options),
+            };
+            finish(input, result);
+        }
+    });
+}
+
 fn batch(options: &Options, mut report: impl FnMut(&Path, Result<Success>)) {
     let mut names = OutputNames::default();
     let mut remaining = if options.merge {
@@ -707,35 +786,8 @@ fn batch(options: &Options, mut report: impl FnMut(&Path, Result<Success>)) {
     while !remaining.is_empty() {
         let (group, rest) = remaining.split_at(batch_len(remaining, options));
         remaining = rest;
-        let mut finish = |input: &Path, result: Result<Prepared>| {
+        prepare_group(group, options, |input, result| {
             report(input, result.and_then(|item| names.finish(item)));
-        };
-        if group.len() == 1 {
-            finish(&group[0], prepare(&group[0], options));
-            continue;
-        }
-        std::thread::scope(|scope| {
-            // 主线程参与转换。跨线程只带回临时文件和错误文本。
-            let tasks: Vec<_> = group[1..]
-                .iter()
-                .map(|input| {
-                    std::thread::Builder::new().spawn_scoped(scope, move || {
-                        prepare(input, options).map_err(|e| e.to_string())
-                    })
-                })
-                .collect();
-            finish(&group[0], prepare(&group[0], options));
-            for (input, task) in group[1..].iter().zip(tasks) {
-                let result = match task {
-                    Ok(handle) => match handle.join() {
-                        Ok(result) => result.map_err(Into::into),
-                        Err(_) => Err("转换线程异常".into()),
-                    },
-                    // 线程资源不足时在主线程继续。
-                    Err(_) => prepare(input, options),
-                };
-                finish(input, result);
-            }
         });
     }
 }
@@ -834,6 +886,10 @@ fn main() -> ExitCode {
 mod tests {
     use super::*;
     use image::{RgbImage, Rgba, RgbaImage};
+
+    fn convert(input: &Path, options: &Options) -> Result<Success> {
+        OutputNames::default().finish(prepare(input, options)?)
+    }
 
     #[test]
     fn routes_are_unique_and_exclude_unrelated_types() {
@@ -946,21 +1002,108 @@ mod tests {
         RgbImage::new(8, 12).save(&source)?;
         let valid = json!(["--to", "jpg", "--quality", "90", "--", source]);
         let multiple = json!(["--to", "bmp", source, source]);
-        let lines = format!("bad\n{multiple}\n{valid}\n");
+        let prefetch = json!(["--prefetch", "--to", "png", "--", source, source]);
+        let lines = format!("bad\n{multiple}\n{prefetch}\n{valid}\n[\"--next\"]\n");
         let mut out = Vec::new();
         worker(lines.as_bytes(), &mut out)?;
         let replies = String::from_utf8(out)?
             .lines()
             .map(serde_json::from_str::<serde_json::Value>)
             .collect::<std::result::Result<Vec<_>, _>>()?;
-        assert_eq!(replies.len(), 3);
+        assert_eq!(replies.len(), 5);
         assert!(replies[..2].iter().all(|v| v["error"].is_string()));
         assert!(!source.with_extension("bmp").exists());
-        assert_eq!(replies[2]["output"], json!(source.with_extension("jpg")));
+        assert_eq!(replies[2]["queued"], 1);
+        assert_eq!(replies[3]["output"], json!(source.with_extension("jpg")));
+        assert!(replies[4]["error"].is_string());
+        assert_eq!(fs::read_dir(root.path())?.count(), 3);
         assert_eq!(
             image::image_dimensions(source.with_extension("jpg"))?,
             (8, 12)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn worker_prefetch_publishes_only_confirmed_files_in_order() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let out = root.path().join("输出");
+        let mut images = Vec::new();
+        for n in 1..=4 {
+            let dir = root.path().join(n.to_string());
+            fs::create_dir(&dir)?;
+            let path = dir.join("相同.png");
+            RgbImage::new(32 + n, 16).save(&path)?;
+            images.push(path);
+        }
+        let run = |inputs: &[PathBuf], next: usize| -> Result<Vec<serde_json::Value>> {
+            let mut args = vec![
+                "--prefetch",
+                "--to",
+                "jpg",
+                "-o",
+                out.to_str().unwrap(),
+                "--",
+            ];
+            args.extend(inputs.iter().map(|p| p.to_str().unwrap()));
+            let request = format!("{}\n{}", json!(args), "[\"--next\"]\n".repeat(next));
+            let mut log = Vec::new();
+            worker(request.as_bytes(), &mut log)?;
+            Ok(String::from_utf8(log)?
+                .lines()
+                .map(serde_json::from_str)
+                .collect::<std::result::Result<_, _>>()?)
+        };
+        // 模拟第二项后关闭输入。其余两项不能提前发布，也不能遗留中间文件。
+        let first = run(&images, 1)?;
+        assert_eq!(first[0]["queued"], 3);
+        assert_eq!(first[1]["queued"], 2);
+        assert_eq!(fs::read_dir(&out)?.count(), 2);
+        let rest = run(&images[2..], 2)?;
+        assert!(rest[2]["error"].is_string());
+        for (i, reply) in first.iter().chain(&rest[..2]).enumerate() {
+            let dest = reply["output"].as_str().unwrap();
+            assert_eq!(image::image_dimensions(dest)?, (33 + i as u32, 16));
+        }
+        assert_eq!(fs::read_dir(&out)?.count(), 4);
+        // 探测不通过时不受理该文件及其后缀，仍然能转换队首。
+        fs::write(&images[1], b"bad")?;
+        let single = run(&images, 1)?;
+        assert!(single[0]["output"].is_string() && single[0].get("queued").is_none());
+        assert!(single[1]["error"].is_string());
+        assert_eq!(fs::read_dir(&out)?.count(), 5);
+        Ok(())
+    }
+
+    #[test]
+    fn worker_prefetch_preserves_the_queue_after_an_error() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let [first, bad, last] = ["first.csv", "bad.csv", "last.csv"].map(|p| root.path().join(p));
+        fs::write(&first, "id\n1")?;
+        fs::write(&bad, "id,id\n2,2")?;
+        fs::write(&last, "id\n3")?;
+        // 表头冲突只能在转换时发现。队中失败仍要占一个回复，后续项必须等下一次确认。
+        let group = json!(["--prefetch", "--to", "json", "--", first, bad, last]);
+        let mut log = Vec::new();
+        let requests = format!("{group}\n[\"--next\"]\n[\"--next\"]\n");
+        worker(requests.as_bytes(), &mut log)?;
+        let replies = String::from_utf8(log)?
+            .lines()
+            .map(serde_json::from_str::<serde_json::Value>)
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        assert_eq!(replies.len(), 3);
+        assert_eq!(replies[0]["queued"], 2);
+        assert_eq!(replies[1]["queued"], 1);
+        assert!(replies[1]["error"].is_string());
+        assert!(replies[2].get("queued").is_none());
+        assert!(!bad.with_extension("json").exists());
+        for (i, path, id) in [(0, first, "1"), (2, last, "3")] {
+            let dest = path.with_extension("json");
+            assert_eq!(replies[i]["output"], json!(dest));
+            let rows: serde_json::Value = serde_json::from_slice(&fs::read(dest)?)?;
+            assert_eq!(rows, json!([{"id": id}]));
+        }
+        assert_eq!(fs::read_dir(root.path())?.count(), 5);
         Ok(())
     }
 

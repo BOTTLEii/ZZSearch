@@ -128,6 +128,7 @@ def samples(root, groups):
         frames = [Image.new("RGB", (640, 360), (i * 5, 42, 52)) for i in range(40)]
         frames[0].save(gif, save_all=True, append_images=frames[1:], duration=70, loop=2)
         yield "gif", [gif], "apng"
+        yield "gif-webp", [gif], "webp"
     if "pdf" in groups:
         noise = random.Random(42).randbytes(2048**2 * 3)
         for name, data in [("pdf", noise), ("pdf-solid", b"\x7f" * len(noise)),
@@ -140,17 +141,38 @@ def samples(root, groups):
                     page.insert_image(page.rect, pixmap=image)
                 doc.save(pdf)
             yield name, [pdf] * 3, "pdf"
+        # 显式引用相同的图像对象，避免生成器是否自动去重影响拆分计时。
+        shared = root / "shared.pdf"
+        with pymupdf.open() as doc:
+            pixmap = pymupdf.Pixmap(pymupdf.csRGB, 896, 896, b"\x01\x50\xff" * 896**2, False)
+            for i in range(15):
+                page = doc.new_page(width=896, height=896)
+                if i == 0:
+                    xref = page.insert_image(page.rect, pixmap=pixmap)
+                else:
+                    page.insert_image(page.rect, xref=xref)
+                page.insert_text((28, 35), f"Split check {i+1}")
+            doc.save(shared, deflate=False)
+        yield "pdf-shared", [shared], "split"
+        pages = root / "pages.pdf"
+        with pymupdf.open() as doc:
+            for i in range(400):
+                doc.new_page().insert_text((28, 35), f"Page {i+1}")
+            doc.save(pages)
+        yield "pdf-pages", [pages, pages], "pdf"
     if "batch" in groups:
-        items = []
-        for i in range(8):
-            src = root / f"batch-{i}.png"
-            Image.new("RGB", (1920, 1080), (i, 60, 80)).save(src)
-            items.append(src)
-        yield "batch", items, "jpg"
+        yield "batch", batch_images(root), "jpg"
         tiny = root / "tiny.png"
         Image.new("RGB", (16, 16)).save(tiny)
         yield "collision", [tiny] * 100, "jpg"
         yield "existing", [tiny], "jpg"
+
+
+def batch_images(root):
+    items = [root / f"batch-{i}.png" for i in range(8)]
+    for i, src in enumerate(items):
+        Image.new("RGB", (1920, 1080), (i, 60, 80)).save(src)
+    return items
 
 
 def fingerprints(path):
@@ -206,7 +228,11 @@ def measure(binary, name, inputs, target, out, jobs):
         for file in item["outputs"]:
             path = Path(file)
             raw[path.name], hashes[path.name] = fingerprints(path)
-    assert len(hashes) == reply["converted"]
+    if target == "split":
+        with pymupdf.open(inputs[0]) as src:
+            assert len(hashes) == len(src) == len(reply["files"][0]["outputs"])
+    else:
+        assert len(hashes) == reply["converted"]
     if name == "existing":
         assert list(hashes) == ["tiny (500).jpg"]
         assert len(list(out.iterdir())) == 501
@@ -248,6 +274,55 @@ def worker_fonts(root, binaries):
             finally:
                 if proc.poll() is None:
                     proc.kill()
+
+
+def worker_batch(root, binaries, rounds, items, target, label):
+    def run(binary, lanes, limit):
+        with tempfile.TemporaryDirectory(dir=root) as out:
+            files = []
+            queued = 0
+            start = time.perf_counter()
+            with psutil.Popen([binary.resolve(), "--worker"], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+                try:
+                    for i in range(limit):
+                        if queued:
+                            command = ["--next"]
+                        else:
+                            group = items[i:i + lanes]
+                            command = ["--prefetch"] if len(group) > 1 else []
+                            command += ["--builtin", "--to", target, "-o", out, "--", *map(str, group)]
+                        proc.stdin.write((json.dumps(command) + "\n").encode())
+                        proc.stdin.flush()
+                        reply = json.loads(proc.stdout.readline())
+                        if i == 0:
+                            first = time.perf_counter() - start
+                        assert reply.get("queued", 0) == (queued or len(group)) - 1, reply
+                        queued = reply.get("queued", 0)
+                        files.append(Path(reply["output"]))
+                    peak = proc.memory_info().peak_wset
+                    proc.stdin.close()
+                    assert proc.wait(timeout=30) == 0
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+            elapsed = time.perf_counter() - start
+            assert len(set(files)) == limit and set(files) == set(Path(out).iterdir())
+            return (first * 1000, elapsed * 1000, peak / 2**20), [(f.name, fingerprints(f)[0]) for f in files]
+
+    reference = None
+    stats = [[], []]
+    for i in range(rounds + 1):
+        for index in ([1, 0] if i % 2 else [0, 1]):
+            timing, files = run(binaries[index], (1, 4)[index], len(items))
+            if reference is None:
+                reference = files
+            assert files == reference
+            if i:
+                stats[index].append(timing)
+    for limit in (1, 2, 3):
+        assert run(binaries[1], 4, limit)[1] == reference[:limit]
+    print(label, "first ms / total ms / peak MiB",
+          *[[round(statistics.median(v), 2) for v in zip(*runs)] for runs in stats], flush=True)
 
 
 def compatibility(root, binaries):
@@ -326,7 +401,7 @@ def main():
     parser.add_argument("after", type=Path)
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--jobs", type=int, choices=range(1, 5), help="仅用于后一个版本的 batch 样本")
-    groups = "data focus pipeline sheet image animation pdf batch worker compatibility".split()
+    groups = "data focus pipeline sheet image animation pdf batch worker prefetch compatibility".split()
     parser.add_argument("--groups", nargs="+", choices=groups, default=groups)
     parser.add_argument("--only", nargs="+", help="只跑指定名称的命令行样本，如 jsonl pdf-solid")
     args = parser.parse_args()
@@ -365,6 +440,17 @@ def main():
             parser.error(f"分组中没有这些样本 {sorted(remaining)}")
         if not args.only and "worker" in args.groups:
             worker_fonts(Path(folder), [args.before, args.after])
+        if not args.only and "prefetch" in args.groups:
+            root = Path(folder)
+            binaries = [args.before, args.after]
+            worker_batch(root, binaries, args.rounds, batch_images(root), "jpg", "prefetch")
+            items = []
+            for i in range(640):
+                src = root / f"item-{i}" / "复用.csv"
+                src.parent.mkdir()
+                src.write_text(f"idx,txt\n{i},示例\n", encoding="utf-8")
+                items.append(src)
+            worker_batch(root, binaries, args.rounds, items, "json", "prefetch-collision")
         if not args.only and "compatibility" in args.groups:
             compatibility(Path(folder), [args.before, args.after])
 

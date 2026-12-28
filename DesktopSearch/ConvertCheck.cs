@@ -127,6 +127,7 @@ partial class Search {
             checkWorker();
             progress.ValueChanged-=stop;
             RequireConversion(panel.Files.Count(x=>x.Output!=null)==2 && File.ReadAllText(first)=="保留","取消或重名保护");
+            RequireConversion(Directory.GetFiles(dest).Length==3,"取消后提前保存或遗留临时文件");
             var batch=panel.Run();
             input.Text=original;await typed;layout();
             RequireConversion(grid.Items.Count==1,"转换期间无法搜索");
@@ -140,7 +141,9 @@ partial class Search {
             RequireConversion(sources.All(path=>File.ReadAllBytes(path).SequenceEqual(bytes)),"原图被修改");
             log.WriteLine("conversion_batch=cancel:2,resume:68,originals:70,collision:ok");
 
-            panel.Get<Button>("Clear").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            panel.Get<ListBox>("Files").SelectAll();
+            panel.Get<Button>("Remove").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            RequireConversion(panel.Files.Count==0 && progress.Value==0 && !panel.Get<Button>("Locate").IsEnabled,"全选移除");
             var bad=Path.Combine(folder,"损坏.png");
             File.WriteAllText(bad,"bad");
             var drop=new DataObject(DataFormats.FileDrop,new[]{sources[0],bad,folder,sources[0]});
@@ -152,11 +155,38 @@ partial class Search {
             await panel.Run();
             checkWorker();
             RequireConversion(panel.Files[0].Output!=null && panel.Files[1].Error!=null,"混合错误");
+            {
+                // 用尚未创建的源路径覆盖大批量列表刷新，保留两条真实的成功和失败记录供下次重试。
+                var retained=panel.Files.ToArray();
+                var list=panel.Get<ListBox>("Files");
+                var remove=panel.Get<Button>("Remove");
+                var extra=Enumerable.Range(0,2048).Select(i=>Path.Combine(folder,"追加 "+i+".png")).ToArray();
+                string sub=Directory.CreateDirectory(Path.Combine(folder,"目录.png")).FullName;
+                list.SelectAll();
+                panel.Add(extra.Concat(new[]{extra[1].ToUpperInvariant(),bad,sub,sub+".unknown",null,"","bad\0.png","bad|.tar.gz"}).ToArray());
+                RequireConversion(panel.Files.Skip(2).Select(x=>x.Source).SequenceEqual(extra) &&
+                    list.SelectedItems.Cast<ConvertPanel.Item>().SequenceEqual(retained),"批量追加顺序、去重或选区");
+                list.SelectAll();
+                foreach(var row in retained)list.SelectedItems.Remove(row);
+                remove.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                RequireConversion(panel.Files.SequenceEqual(retained) && progress.Value==2 && progress.Maximum==2 &&
+                    (string)panel.Get<ComboBox>("Format").SelectedItem=="BMP" && !remove.IsEnabled,"批量移除丢失转换状态");
+                panel.Add(new[]{extra[1],extra[0]});
+                RequireConversion(panel.Files.Count==4 && panel.Files[2].Source==extra[1],"批量移除后重新添加");
+                list.SelectedItems.Add(panel.Files[2]);
+                list.SelectedItems.Add(panel.Files[3]);
+                remove.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                RequireConversion(panel.Files.SequenceEqual(retained),"重新添加后移除");
+                log.WriteLine("conversion_list=2048,selection,order,readd,state:ok");
+            }
+            panel.Get<ListBox>("Files").SelectAll();
             File.WriteAllBytes(bad,bytes);
             await panel.Run();
             checkWorker();
             RequireConversion(panel.Files.All(x=>File.Exists(x.Output)) && Directory.GetFiles(folder,"*.bmp").Length==2,
                 "重试不应重复处理成功项");
+            RequireConversion(panel.Files[1].Error==null && panel.Get<ListBox>("Files").SelectedItems.Count==2,
+                "重试未清除错误或丢失选区");
             log.WriteLine("conversion_drop=mixed,retry:ok,cleanup:ok");
             panel.Get<ComboBox>("Format").SelectedItem="PNG";
             progress.ValueChanged+=(s,e)=>{if(e.NewValue==1)panel.Window.Close();};

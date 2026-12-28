@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
+using System.Collections.Specialized;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
@@ -67,10 +69,21 @@ partial class Search {
 
 sealed class ConvertPanel {
     internal const int Limit=10000;
+    const int BatchSize=256;
     internal readonly Window Window;
     [DataContract]
-    internal sealed class Item {
+    internal sealed class Item : INotifyPropertyChanged {
+        public event PropertyChangedEventHandler PropertyChanged;
+        // 保持列表项和选择不变，只通知已经绑定到该项的可见行。
+        internal void SetResult(Item result){
+            Outputs=result==null?null:result.Outputs;
+            Notice=result==null?null:result.Notice;
+            Error=result==null?null:result.Error;
+            var changed=PropertyChanged;
+            if(changed!=null)changed(this,new PropertyChangedEventArgs(String.Empty));
+        }
         internal string Source;
+        [DataMember(Name="queued")] internal int Queued {get;set;}
         [DataMember(Name="error")] internal string Error {get;set;}
         [DataMember(Name="notice")] internal string Notice {get;set;}
         [DataMember(Name="outputs")] internal string[] Outputs {get;set;}
@@ -82,7 +95,18 @@ sealed class ConvertPanel {
         public string Detail {get{return Source+(Error!=null?"\n"+Error:Output!=null?"\n→ "+String.Join("\n→ ",Outputs):"")+
             (String.IsNullOrEmpty(Notice)?"":"\n"+Notice);}}
     }
-    internal readonly ObservableCollection<Item> Files=new ObservableCollection<Item>();
+    internal sealed class FileList : ObservableCollection<Item> {
+        // 批量变更只触发一次列表刷新，保留原有项的引用和相对顺序。
+        internal void Batch(IEnumerable<Item> rows,bool append){
+            CheckReentrancy();
+            if(!append)Items.Clear();
+            foreach(var row in rows)Items.Add(row);
+            OnPropertyChanged(new PropertyChangedEventArgs("Count"));
+            OnPropertyChanged(new PropertyChangedEventArgs("Item[]"));
+            OnCollectionChanged(new NotifyCollectionChangedEventArgs(NotifyCollectionChangedAction.Reset));
+        }
+    }
+    internal readonly FileList Files=new FileList();
     readonly HashSet<string> paths=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
     readonly CheckBox builtin;
     readonly ComboBox format;
@@ -148,8 +172,15 @@ sealed class ConvertPanel {
             Files.Clear();paths.Clear();RefreshFormats();
         };
         Get<Button>("Remove").Click+=delegate{
-            foreach(var item in list.SelectedItems.Cast<Item>().ToArray()){
-                paths.Remove(item.Source);Files.Remove(item);
+            if(list.SelectedItems.Count==Files.Count){Files.Clear();paths.Clear();}
+            else if(list.SelectedItems.Count<BatchSize){
+                foreach(var item in list.SelectedItems.Cast<Item>().ToArray()){
+                    paths.Remove(item.Source);Files.Remove(item);
+                }
+            }else{
+                var removed=new HashSet<Item>(list.SelectedItems.Cast<Item>());
+                foreach(var row in removed)paths.Remove(row.Source);
+                Files.Batch(Files.Where(item=>!removed.Contains(item)).ToArray(),append:false);
             }
             RefreshFormats();
         };
@@ -269,10 +300,22 @@ sealed class ConvertPanel {
         if(Running){Message("请等待当前批次结束后再添加。");return;}
         if(inputs.Length>Limit-Files.Count){Message("单批最多 "+Limit.ToString("N0")+" 项，请拆分添加。");return;}
         int before=Files.Count;
-        foreach(string path in inputs){
-            if(routes.ContainsKey(Extension(path)) && !Directory.Exists(path) && paths.Add(path))
-                Files.Add(new Item{Source=path});
-        }
+        // 多线程只读格式表和当前路径集合，窗口线程按原始下标去重、添加。
+        var invalid=Path.GetInvalidPathChars();
+        var accepted=new bool[inputs.Length];
+        Action<int> check=i=>{
+            string path=inputs[i];
+            if(String.IsNullOrEmpty(path) || path.IndexOfAny(invalid)>=0)return;
+            accepted[i]=routes.ContainsKey(Extension(path)) && !paths.Contains(path) && !Directory.Exists(path);
+        };
+        if(inputs.Length<BatchSize){for(int i=0;i<inputs.Length;i++)check(i);}
+        else Parallel.For(0,inputs.Length,new ParallelOptions{MaxDegreeOfParallelism=Math.Min(16,Environment.ProcessorCount)},check);
+        var batch=new List<Item>(inputs.Length);
+        for(int i=0;i<inputs.Length;i++)
+            if(accepted[i] && paths.Add(inputs[i]))batch.Add(new Item{Source=inputs[i]});
+        // 追加会影响已选条目的容器，小批量逐项通知更快。
+        if(batch.Count<2048)foreach(var row in batch)Files.Add(row);
+        else Files.Batch(batch,append:true);
         RefreshFormats();
         int skipped=inputs.Length-(Files.Count-before);
         if(skipped>0)Message("跳过 "+skipped+" 项重复或不支持的文件");
@@ -308,7 +351,7 @@ sealed class ConvertPanel {
         if(repeat)done=0;
         failed=0;
         for(int i=0;i<Files.Count;i++)
-            if(repeat || Files[i].Error!=null)Files[i]=new Item{Source=Files[i].Source};
+            if(repeat || Files[i].Error!=null)Files[i].SetResult(null);
         cancel=false;Running=true;Update();
         string error=null;
         try{
@@ -319,34 +362,48 @@ sealed class ConvertPanel {
             if(folder!=null)args.AddRange(new[]{"-o",folder});
             args.Add("--");
             var pending=Files.Select((item,index)=>new {item.Source,item.Output,index}).Where(x=>x.Output==null).ToArray();
-            if(merge)args.AddRange(pending.Select(x=>x.Source));else args.Add("");
+            if(merge)args.AddRange(pending.Select(x=>x.Source));
             await Task.Run(()=>Service.WithWorker(programs,(writer,reader)=>{
                 var request=new DataContractJsonSerializer(typeof(string[]));
                 var response=new DataContractJsonSerializer(typeof(Item));
-                foreach(var file in pending.Take(merge?1:pending.Length)){
+                int lanes=Math.Min(4,Environment.ProcessorCount),queued=0;
+                for(int i=0;i<(merge?1:pending.Length);i++){
                     if(cancel)break;
-                    if(!merge)args[args.Count-1]=file.Source;
+                    var file=pending[i];
+                    // 等上一次的进度和取消操作返回后，才允许引擎把下一份临时结果保存到磁盘。
+                    int offered=merge?1:Math.Min(lanes,pending.Length-i);
+                    var command=new List<string>();
+                    if(queued>0)command.Add("--next");
+                    else{
+                        if(offered>1)command.Add("--prefetch");
+                        command.AddRange(args);
+                        if(!merge)for(int j=0;j<offered;j++)command.Add(pending[i+j].Source);
+                    }
                     using(var buffer=new MemoryStream()){
-                        request.WriteObject(buffer,args.ToArray());
+                        request.WriteObject(buffer,command.ToArray());
                         writer.WriteLine(Encoding.UTF8.GetString(buffer.GetBuffer(),0,(int)buffer.Length));
                     }
                     string line=reader.ReadLine();
                     if(line==null)throw new IOException("转换引擎意外退出");
                     Item item;
                     using(var buffer=new MemoryStream(Encoding.UTF8.GetBytes(line)))item=(Item)response.ReadObject(buffer);
+                    if(item.Queued<0 || item.Queued>=offered || (queued>0 && item.Queued!=queued-1))
+                        throw new InvalidDataException("转换引擎返回的待保存数量不符");
+                    queued=item.Queued;
                     if(item.Error==null && (item.Outputs==null || item.Outputs.Length==0))
                         throw new InvalidDataException("转换引擎未返回结果");
                     item.Source=file.Source;
                     Window.Dispatcher.Invoke(new Action(delegate{
                         if(merge){
-                            foreach(var row in pending)Files[row.index]=new Item{Source=row.Source,Outputs=item.Outputs,Error=item.Error,Notice=item.Notice};
-                        }else Files[file.index]=item;
+                            foreach(var row in pending)Files[row.index].SetResult(item);
+                        }else Files[file.index].SetResult(item);
                         int count=merge?pending.Length:1;
                         if(item.Error==null){done+=count;lastOutput=item.Output;}else failed+=count;
                         progress.Value=done+failed;
                         Message((done+failed)+" / "+Files.Count+"    "+item.Name);
                     }));
                 }
+                return queued>0;
             }));
         }catch(Exception e){error=e.Message;}
         finally{
@@ -361,11 +418,19 @@ sealed class ConvertPanel {
 }
 
 static partial class Service {
-    internal static void WithWorker(Dictionary<string,string> programs,Action<StreamWriter,StreamReader> work){
+    internal static void WithWorker(Dictionary<string,string> programs,Func<StreamWriter,StreamReader,bool> work){
         WithConverter("--worker",programs,child=>{
             // 只由 StandardInput 关闭管道，否则重复刷新会跳过 WaitForExit。
+            bool pending;
             using(var writer=new StreamWriter(child.StandardInput.BaseStream,new UTF8Encoding(false),4096,true){AutoFlush=true})
-                work(writer,child.StandardOutput);
+                pending=work(writer,child.StandardOutput);
+            if(pending){
+                // 等预取任务清理临时文件，避免在异常退出时无限期等待管道 EOF。
+                child.StandardInput.Close();
+                var end=child.StandardOutput.ReadLineAsync();
+                if(!end.Wait(30000))throw new TimeoutException("取消后等待转换引擎清理超时");
+                if(end.Result!=null)throw new InvalidDataException("取消后收到额外的转换结果");
+            }
         });
     }
     internal static void PreviewPdf(byte[] input,Stream output,CancellationToken token){

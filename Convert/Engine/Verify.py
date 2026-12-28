@@ -214,17 +214,24 @@ def image_streams():
     pixels = [noise, noise[:len(noise)//2] + bytes(len(noise)//2),
               solid, solid[:-1] + b"\x44"]
     with pymupdf.open() as doc:
+        images = []
         for data in pixels:
             page = doc.new_page(width=640, height=640)
-            page.insert_image(page.rect, pixmap=pymupdf.Pixmap(pymupdf.csRGB, 640, 640, data, False))
+            image = pymupdf.Pixmap(pymupdf.csRGB, 640, 640, data, False)
+            images.append(page.insert_image(page.rect, pixmap=image))
+        for i in (2, 0, 1, 2):
+            page = doc.new_page(width=640, height=640)
+            page.insert_image(page.rect, xref=images[i])
+            pixels.append(pixels[i])
         doc.save(src, deflate=False)
     parts = run(src, "split")
     assert len(parts) == len(pixels)
     order = [2, 2, 3, 1, 0]
     merged = run(parts[order[0]], "pdf", "--merge", *(parts[i] for i in order[1:]))
-    extracted = run(src, "extract", "--pages", "4,3,2,1")
-    for path, expected in [(src, pixels), (merged, [pixels[i] for i in order]),
-                           (extracted, pixels[::-1])]:
+    extracted = run(src, "extract", "--pages", "8,7,6,5,4,3,2,1")
+    checks = [(src, pixels), (merged, [pixels[i] for i in order]), (extracted, pixels[::-1])]
+    checks.extend((path, [data]) for path, data in zip(parts, pixels))
+    for path, expected in checks:
         with pymupdf.open(path) as doc:
             assert len(doc) == len(expected)
             for page, data in zip(doc, expected):
@@ -672,6 +679,29 @@ def jobs():
             expected = [digest(f) for f in files]
         else:
             assert [digest(f) for f in files] == expected
+    output = root / "跨组编号"
+    output.mkdir()
+    files = [output / ("同名.jpg" if not i else f"同名 ({i}).jpg") for i in range(5)]
+    with subprocess.Popen([exe, "--worker"], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+        def send(*sources):
+            command = ["--next"]
+            if sources:
+                command = ["--prefetch"] if len(sources) > 1 else []
+                command.extend(["--builtin", "--to", "jpg", "-o", str(output), "--", *map(str, sources)])
+            proc.stdin.write((json.dumps(command) + "\n").encode())
+            proc.stdin.flush()
+            return Path(json.loads(proc.stdout.readline())["output"])
+
+        published = [send(inputs[0], inputs[1]), send()]
+        assert published == files[:2]
+        files[0].unlink()
+        files[2].write_bytes(b"keep")
+        published = [send(inputs[3]), send(inputs[4], inputs[5]), send(inputs[6])]
+        assert published == [files[3], files[4], files[0]]
+        proc.stdin.close()
+        assert proc.wait(timeout=15) == 0
+    assert set(output.iterdir()) == set(files) and files[2].read_bytes() == b"keep"
+    assert [digest(files[i]) for i in (0, 1, 3, 4)] == [expected[i] for i in (5, 1, 2, 3)]
     assert [digest(src) for src in inputs] == original
     print("jobs 1/2/4 OK")
 
