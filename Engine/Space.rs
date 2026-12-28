@@ -18,12 +18,12 @@ struct Total {
     revision: u64,
 }
 impl Total {
-    fn add(&mut self, bytes: u64) -> io::Result<()> {
+    fn add(&mut self, bytes: u64, files: usize) -> io::Result<()> {
         self.bytes = self
             .bytes
             .checked_add(bytes)
             .ok_or_else(|| io::Error::other("统计大小超出范围"))?;
-        self.files += 1;
+        self.files += files;
         Ok(())
     }
 }
@@ -37,44 +37,78 @@ fn tile_revision(slot: u32, row: &Row) -> u64 {
     }
 }
 
-#[derive(Default)]
-struct Level {
-    folders: SlotMap<Total>,
-    files: Vec<(u32, Total)>,
+// 堆顶是预览中最先被淘汰的文件。大小相同时保留槽号较小的文件。
+#[derive(PartialEq, Eq, PartialOrd, Ord, Clone, Copy, Default)]
+struct Leaf {
+    bytes: std::cmp::Reverse<u64>,
+    slot: u32,
+    revision: u64,
 }
-impl Level {
-    fn add(&mut self, v: &Volume, slot: u32, bytes: u64, limit: usize) -> io::Result<()> {
-        let revision = tile_revision(slot, v.row(slot).ok_or_else(invalid)?);
-        if slot & FOLDER != 0 {
-            let folder = self.folders.entry(slot).or_insert(Total {
-                revision,
-                ..Total::default()
-            });
-            if folder.revision != revision {
-                return Err(io::Error::other("目录结构已变化，请刷新"));
-            }
-            return folder.add(bytes);
-        }
-        self.files.push((
+impl Leaf {
+    fn new(slot: u32, row: &Row, bytes: u64) -> Self {
+        debug_assert_eq!(slot & FOLDER, 0);
+        Self {
             slot,
-            Total {
-                bytes,
-                files: 1,
-                revision,
-            },
-        ));
-        if self.files.len() >= 2 * limit {
-            self.files.select_nth_unstable_by_key(limit, rank);
-            self.files.truncate(limit);
+            revision: row.revision,
+            bytes: std::cmp::Reverse(bytes),
         }
-        Ok(())
+    }
+    fn item(&self) -> (u32, Total) {
+        (
+            self.slot,
+            Total {
+                bytes: self.bytes.0,
+                revision: self.revision,
+                files: 1,
+            },
+        )
+    }
+}
+// 顶层目录直接带上第二层统计。只做一次目录查找，末层没有子表。
+#[derive(Default)]
+struct Level<Children = ()> {
+    folders: SlotMap<(Total, Children)>,
+    files: std::collections::BinaryHeap<Leaf>,
+}
+impl<Children: Default> Level<Children> {
+    fn folder(
+        &mut self,
+        v: &Volume,
+        slot: u32,
+        bytes: u64,
+        files: usize,
+    ) -> io::Result<&mut Children> {
+        debug_assert_ne!(slot & FOLDER, 0);
+        let revision = tile_revision(slot, v.row(slot).ok_or_else(invalid)?);
+        let (folder, detail) = self.folders.entry(slot).or_insert_with(|| {
+            (
+                Total {
+                    revision,
+                    ..Total::default()
+                },
+                Children::default(),
+            )
+        });
+        if folder.revision != revision {
+            return Err(io::Error::other("目录结构已变化，请刷新"));
+        }
+        folder.add(bytes, files)?;
+        Ok(detail)
+    }
+    // 文件大小固定，保留能进入预览的候选即可。目录总量还会增长，不能按同样方式淘汰。
+    fn file(&mut self, item: Leaf, limit: usize) {
+        if self.files.len() < limit {
+            self.files.push(item);
+        } else if item < *self.files.peek().unwrap() {
+            *self.files.peek_mut().unwrap() = item;
+        }
     }
     fn largest(&self, limit: usize) -> Vec<(u32, Total)> {
-        let mut items = self.files.clone();
+        let mut items: Vec<_> = self.files.iter().map(Leaf::item).collect();
         // 宽目录每次预览只保留两批候选。分界点之后的目录不可能进入当前前列。
         let mut cutoff = None;
-        for (&slot, &total) in &self.folders {
-            let item = (slot, total);
+        for (&slot, (total, _)) in &self.folders {
+            let item = (slot, *total);
             if cutoff.is_some_and(|end| rank(&item) >= end) {
                 continue;
             }
@@ -96,6 +130,24 @@ fn rank(&(slot, total): &(u32, Total)) -> (u64, u32) {
     (!total.bytes, slot)
 }
 
+// 深度零表示尚未访过，已缓存的目录至少离卷根一层。
+// 两个图块槽号带 FOLDER 位，零表示该层没有目录。
+#[derive(Default, Clone, Copy)]
+struct CachedRoute {
+    depth: u16,
+    slots: [u32; 2],
+}
+
+// 同一批内的目录结构不变。两个图块都是目录时只合计数量和字节。
+// 第二层是文件时暂存一组明细，写入时仍逐个检查版本并选出最大的文件。
+#[derive(Default)]
+struct FolderRun {
+    pair: [u32; 2],
+    leaves: [Leaf; DETAIL],
+    bytes: u64,
+    files: usize,
+}
+
 #[derive(Default)]
 pub(super) struct Map {
     allocated: bool,
@@ -106,18 +158,41 @@ pub(super) struct Map {
     skipped: usize,
     duplicates: usize,
     aliases: SlotMap<u64>,
+    linked: Vec<u64>,
     seen: HashSet<u64, std::hash::BuildHasherDefault<FileIdHasher>>,
     total: Total,
-    top: Level,
-    details: SlotMap<Level>,
-    routes: HashMap<u64, Route, std::hash::BuildHasherDefault<FileIdHasher>>,
+    top: Level<Level>,
+    routes: SlotMap<CachedRoute>,
+    direct_routes: Vec<CachedRoute>,
     last: Option<(u64, Route)>,
-    trail: Vec<(u64, u32)>,
+    trail: Vec<u32>,
     directory_generation: u64,
 }
 impl Map {
     pub(super) fn needs_measurement(&self, v: &Volume) -> bool {
         self.allocated || v.cursor.is_none()
+    }
+
+    fn index_links(&mut self, v: &Volume) {
+        if v.catalog.links.is_empty() {
+            return;
+        }
+        // 标记所有名称（含主路径），大多数普通文件只查位图，不访问链接散列表。
+        self.linked.resize(v.rows.len().div_ceil(64), 0);
+        self.aliases
+            .reserve(v.catalog.links.len().saturating_mul(2).min(v.rows.len()));
+        for (&id, extra) in &v.catalog.links {
+            for i in v.slots.get(id).into_iter().chain(extra.iter().copied()) {
+                self.linked[i / 64] |= 1 << (i % 64);
+                self.aliases.insert(i as u32, id);
+            }
+        }
+    }
+    fn link_id(&self, slot: u32) -> Option<u64> {
+        if self.linked.get(slot as usize / 64)? & (1 << (slot % 64)) == 0 {
+            return None;
+        }
+        self.aliases.get(&slot).copied()
     }
 
     // 普通扫描或统计分配大小时，复用本批核验已取得的大小与硬链接编号。
@@ -159,47 +234,90 @@ impl Map {
             .collect())
     }
 
-    // 只缓存分析根目录以内的两层归属。首次沿父链上溯，遇到已有归属就停止，
-    // 再沿原路填入祖先和子目录，避免在长链上为每层重复走到卷根。
+    fn prepare_routes(&mut self, v: &Volume, count: usize) {
+        // 候选量达到目录槽数的四分之一后按槽位直接寻址，最多约 12 MiB。
+        // 较小选区和超大目录表只缓存实际访问的目录。
+        let len = v.folders.len();
+        if len <= count.saturating_mul(4) && len <= 1_048_576 {
+            self.direct_routes.resize(len, CachedRoute::default());
+        } else {
+            self.routes
+                .reserve(v.dirs.len().min(count / 8).min(131_072));
+        }
+    }
+    fn remember_route(&mut self, slot: u32, depth: usize, route: Route) {
+        debug_assert!((1..=PARENT_LIMIT).contains(&depth));
+        let hit = CachedRoute {
+            depth: depth as u16,
+            slots: route.map(Option::unwrap_or_default),
+        };
+        if let Some(cell) = self.direct_routes.get_mut(slot as usize) {
+            *cell = hit;
+        } else {
+            self.routes.insert(slot, hit);
+        }
+    }
+    // 只缓存分析根目录以内的两层归属。遇到已知祖先时仍要计入它到卷根的距离。
+    #[inline]
     fn route(&mut self, v: &Volume, parent: u64, depth: usize) -> Option<Route> {
+        if parent & 0xffff_ffff_ffff == 5 {
+            return (depth == 0).then_some([None; 2]);
+        }
         if let Some((id, route)) = self.last {
-            if parent == id {
+            if id == parent {
                 return Some(route);
             }
         }
+        self.lookup_route(v, parent, depth)
+    }
+    fn lookup_route(&mut self, v: &Volume, parent: u64, depth: usize) -> Option<Route> {
         let mut id = parent;
         self.trail.clear();
+        let limit = v.dirs.len().min(PARENT_LIMIT);
+        let mut height = depth;
         let mut route = loop {
             if id & 0xffff_ffff_ffff == 5 {
                 if depth != 0 {
-                    self.trail.truncate(self.trail.len().checked_sub(depth)?);
-                    if self.trail.is_empty() {
-                        self.routes.insert(parent, [None; 2]);
+                    let inside = self.trail.len().checked_sub(depth)?;
+                    if inside == 0 {
+                        self.remember_route(self.trail[0], depth, [None; 2]);
                     }
+                    self.trail.truncate(inside);
                 }
                 break [None; 2];
             }
-            if let Some(&known) = self.routes.get(&id) {
-                break known;
+            let slot = *v.dirs.get(&id)?;
+            let known = self
+                .direct_routes
+                .get(slot)
+                .or_else(|| self.routes.get(&(slot as u32)))
+                .filter(|hit| hit.depth != 0);
+            if let Some(hit) = known {
+                height = usize::from(hit.depth);
+                if self.trail.len() + height > limit {
+                    return None;
+                }
+                break hit.slots.map(|s| (s != 0).then_some(s));
             }
-            if self.trail.len() >= v.dirs.len().min(16384) {
+            if self.trail.len() >= limit {
                 return None;
             }
-            let slot = *v.dirs.get(&id)?;
-            self.trail.push((id, FOLDER | slot as u32));
+            self.trail.push(slot as u32);
             id = v.folders[slot].node.parent;
         };
-        for &(id, slot) in self.trail.iter().rev() {
+        while let Some(slot) = self.trail.pop() {
+            height += 1;
             if route[0].is_none() {
-                route[0] = Some(slot);
+                route[0] = Some(FOLDER | slot);
             } else if route[1].is_none() {
-                route[1] = Some(slot);
+                route[1] = Some(FOLDER | slot);
             }
-            self.routes.insert(id, route);
+            self.remember_route(slot, height, route);
         }
         self.last = Some((parent, route));
         Some(route)
     }
+    #[cfg(test)]
     fn add(
         &mut self,
         v: &Volume,
@@ -207,7 +325,40 @@ impl Map {
         depth: usize,
         measurement: Option<(u64, Option<u64>)>,
     ) -> io::Result<()> {
-        let Some((row, (bytes, link))) = key.checked_row(v).zip(measurement) else {
+        let mut run = FolderRun::default();
+        self.add_checked(v, key, depth, key.checked_row(v), measurement, &mut run)?;
+        self.flush_run(v, &mut run)
+    }
+    fn flush_run(&mut self, v: &Volume, run: &mut FolderRun) -> io::Result<()> {
+        if run.files == 0 {
+            return Ok(());
+        }
+        let [first, second] = run.pair;
+        let detail = self.top.folder(v, first, run.bytes, run.files)?;
+        if second != 0 {
+            detail.folder(v, second, run.bytes, run.files)?;
+        } else {
+            if detail.files.is_empty() {
+                detail.files.reserve(run.files.min(DETAIL));
+            }
+            for &item in &run.leaves[..run.files] {
+                detail.file(item, DETAIL);
+            }
+        }
+        run.files = 0;
+        run.bytes = 0;
+        Ok(())
+    }
+    fn add_checked(
+        &mut self,
+        v: &Volume,
+        key: Key,
+        depth: usize,
+        row: Option<&Row>,
+        measurement: Option<Measurement>,
+        run: &mut FolderRun,
+    ) -> io::Result<()> {
+        let Some((row, (bytes, link))) = row.zip(measurement) else {
             self.skipped += 1;
             return Ok(());
         };
@@ -219,24 +370,30 @@ impl Map {
             self.duplicates += 1;
             return Ok(());
         }
-        self.total.add(bytes)?;
-        self.top.add(v, first.unwrap_or(key.slot), bytes, TOP)?;
-        if let Some(folder) = first {
-            self.details.entry(folder).or_default().add(
-                v,
-                second.unwrap_or(key.slot),
-                bytes,
-                DETAIL,
-            )?;
+        self.total.add(bytes, 1)?;
+        let Some(first) = first else {
+            self.top.file(Leaf::new(key.slot, row, bytes), TOP);
+            return Ok(());
+        };
+        let pair = [first, second.unwrap_or_default()];
+        if run.pair != pair || (second.is_none() && run.files == run.leaves.len()) {
+            self.flush_run(v, run)?;
+            run.pair = pair;
         }
+        if second.is_none() {
+            run.leaves[run.files] = Leaf::new(key.slot, row, bytes);
+        }
+        // 总量已经过溢出检查，本组大小不会超过总量。
+        run.bytes += bytes;
+        run.files += 1;
         Ok(())
     }
     fn rows(&self, v: &Volume, allowed: impl Fn(&Path) -> bool) -> Vec<Tile> {
         let mut rows = Vec::new();
 
-        let mut emit = |level: &Level, parent: usize, mut left: Total, limit| {
+        let mut emit = |items: Vec<(u32, Total)>, parent: usize, mut left: Total| {
             let mut children = Vec::new();
-            for (slot, total) in level.largest(limit) {
+            for (slot, total) in items {
                 let Some(row) = v.row(slot) else { continue };
                 if tile_revision(slot, row) != total.revision
                     || !v.path(&row.node).is_some_and(|p| allowed(&p))
@@ -262,10 +419,10 @@ impl Map {
             }
             children
         };
-        let next = emit(&self.top, 0, self.total, TOP);
+        let next = emit(self.top.largest(TOP), 0, self.total);
         for (slot, parent, total) in next {
-            if let Some(level) = self.details.get(&slot) {
-                emit(level, parent, total, DETAIL);
+            if let Some((_, level)) = self.top.folders.get(&slot) {
+                emit(level.largest(DETAIL), parent, total);
             }
         }
         rows
@@ -459,15 +616,16 @@ impl View {
         let generation = v.directory_generation();
         if map.directory_generation != generation {
             map.routes.clear();
+            map.direct_routes.fill(CachedRoute::default());
             map.last = None;
             map.directory_generation = generation;
         }
         let allocated = map.allocated;
         let direct = map.needs_measurement(v);
-        if !direct && map.processed == 0 && self.matched != 0 {
-            for &id in v.catalog.links.keys() {
-                map.aliases
-                    .extend(v.paths(id).map(|slot| (slot as u32, id)));
+        if map.processed == 0 && self.matched != 0 {
+            map.prepare_routes(v, self.ordered.len());
+            if !direct {
+                map.index_links(v);
             }
         }
         let limit = if !direct {
@@ -501,7 +659,9 @@ impl View {
         }
         .into_iter();
         let access = self.rights.borrow();
+        let mut run = FolderRun::default();
         for &key in keys {
+            let row = key.checked_row(v);
             let info = if direct {
                 match map.batch.get(&key) {
                     Some(&value) => Some(value),
@@ -509,7 +669,7 @@ impl View {
                 }
             } else if key.folder() {
                 continue;
-            } else if key.checked_row(v).is_some() {
+            } else if row.is_some() {
                 let slot = key.slot as usize;
                 let attr = v.catalog.attrs.get(slot);
                 let attr = if attr.1 == 0 {
@@ -517,29 +677,32 @@ impl View {
                 } else {
                     Some(attr)
                 };
-                attr.and_then(|(size, _)| {
-                    Some((
-                        u64::try_from(size).ok()?,
-                        map.aliases.get(&key.slot).copied(),
-                    ))
-                })
+                attr.and_then(|(size, _)| Some((u64::try_from(size).ok()?, map.link_id(key.slot))))
             } else {
                 None
             };
             if key.folder() {
                 continue;
             }
-            if info.is_none() && key.checked_row(v).is_none() {
+            if info.is_none() && row.is_none() {
                 let _caller = Caller::enter(pipe)?;
                 match remeasure_changed(v, key, &self.compiled, allocated) {
-                    Ok(Some((current, value))) => map.add(v, current, depth, Some(value))?,
+                    Ok(Some((current, value))) => map.add_checked(
+                        v,
+                        current,
+                        depth,
+                        current.checked_row(v),
+                        Some(value),
+                        &mut run,
+                    )?,
                     Ok(None) => (), // 当前属性不再匹配筛选条件。
                     Err(_) => map.skipped += 1,
                 }
             } else {
-                map.add(v, key, depth, info)?;
+                map.add_checked(v, key, depth, row, info, &mut run)?;
             }
         }
+        map.flush_run(v, &mut run)?;
         map.batch.clear();
         map.processed = end;
         // ordered 仅前 matched 项已核验。分批发布这段前缀，用户在计数期间也可以下钻。
@@ -585,6 +748,32 @@ mod tests {
         Key::new(v.letter as u8, i as u32, v.rows[i].revision)
     }
     #[test]
+    fn link_membership_covers_primary_and_aliases_across_words() -> io::Result<()> {
+        let mut v = Volume {
+            letter: 'D',
+            ..Default::default()
+        };
+        let links = [0, 63, 64, 129];
+        for i in 0..132 {
+            let id = if links.contains(&i) { 17 } else { 100 + i };
+            v.remember(id, node(5, &format!("item{i}")), (7, 1));
+        }
+        let mut map = Map::default();
+        map.index_links(&v);
+        for i in 0..v.rows.len() {
+            let link = map.link_id(i as u32);
+            assert_eq!(link, links.contains(&(i as u64)).then_some(17));
+            map.add(&v, key(&v, i), 0, Some((7, link)))?;
+        }
+        assert_eq!(map.link_id(192), None);
+        assert_eq!(
+            (map.total.files, map.total.bytes, map.duplicates),
+            (129, 129 * 7, 3)
+        );
+        Ok(())
+    }
+
+    #[test]
     fn scoped_totals_preserve_area_and_hide_revoked_or_replaced_names() -> io::Result<()> {
         let mut v = Volume {
             letter: 'D',
@@ -619,6 +808,92 @@ mod tests {
             map.rows(&v, |p| !p.ends_with("图库")),
             vec![(0, "".into(), false, (1 << 34) + 10, 3)]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn route_counts_depth_above_a_cached_ancestor() {
+        let mut v = Volume {
+            letter: 'D',
+            ..Default::default()
+        };
+        let max = PARENT_LIMIT as u64;
+        for n in 1..=max + 2 {
+            v.put_dir(5 + n, node(4 + n, "a"));
+        }
+        for n in [1, max - 1, max, max + 1, max + 2, max] {
+            v.put_name(None, 5 + n, "file");
+        }
+        for count in [1, 100_000] {
+            for depth in [0, 1, 25] {
+                let mut map = Map::default();
+                map.prepare_routes(&v, count);
+                for row in &v.rows {
+                    let parent = row.node.parent;
+                    let expected = v.path(&row.node).is_some() && parent - 5 >= depth as u64;
+                    assert_eq!(
+                        map.route(&v, parent, depth).is_some(),
+                        expected,
+                        "{parent} {depth} {count}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn grouped_folders_match_each_batch_and_recheck_identity() -> io::Result<()> {
+        let mut v = Volume {
+            letter: 'D',
+            ..Default::default()
+        };
+        for (id, parent) in [(6, 5), (7, 5), (8, 6), (9, 6), (10, 7), (11, 8)] {
+            v.put_dir_name(id, parent, &format!("dir{id}"));
+        }
+        let parents = [8, 8, 11, 6, 5, 8, 9, 10, 10, 10, 11, 8, 99];
+        for (i, &parent) in parents.iter().enumerate() {
+            v.put_name(None, parent, &format!("a{i}"));
+        }
+        let mut one = Map::default();
+        let mut groups = Map::default();
+        groups.prepare_routes(&v, parents.len());
+        for slots in [&[0, 1, 2][..], &[3, 4, 5, 6, 7, 8, 9, 10, 11, 12]] {
+            let mut run = FolderRun::default();
+            for &i in slots {
+                let k = key(&v, i);
+                let link = matches!(i, 2 | 7).then_some(18);
+                let info = (i != 8).then_some((if link.is_some() { 7 } else { i as u64 }, link));
+                one.add(&v, k, 0, info)?;
+                groups.add_checked(&v, k, 0, k.checked_row(&v), info, &mut run)?;
+            }
+            groups.flush_run(&v, &mut run)?;
+            assert_eq!(groups.rows(&v, |_| true), one.rows(&v, |_| true));
+            assert_eq!(
+                (groups.skipped, groups.duplicates),
+                (one.skipped, one.duplicates)
+            );
+        }
+        assert_eq!(
+            (groups.total.files, groups.skipped, groups.duplicates),
+            (10, 2, 1)
+        );
+        // 同一目录的直接子文件多于可见明细数时，需要在批内多次提交。
+        let mut run = FolderRun::default();
+        for i in 0..(DETAIL * 3 + 2) {
+            v.put_name(None, 6, &format!("report{i}"));
+            let k = key(&v, v.rows.len() - 1);
+            let info = Some((i as u64 + 1, None));
+            one.add(&v, k, 0, info)?;
+            groups.add_checked(&v, k, 0, k.checked_row(&v), info, &mut run)?;
+        }
+        groups.flush_run(&v, &mut run)?;
+        assert_eq!(groups.rows(&v, |_| true), one.rows(&v, |_| true));
+        // 同一槽位已被另一个目录占用，即使批内只有一个分组也要拒绝旧的汇总。
+        v.folders[2].revision = new_revision();
+        let mut run = FolderRun::default();
+        let k = key(&v, 1);
+        groups.add_checked(&v, k, 0, k.checked_row(&v), Some((2, None)), &mut run)?;
+        assert!(groups.flush_run(&v, &mut run).is_err());
         Ok(())
     }
 
@@ -759,23 +1034,23 @@ mod tests {
             letter: 'D',
             ..Default::default()
         };
-        let mut level = Level::default();
+        let mut level = Level::<()>::default();
         let mut expected = Vec::new();
         for i in 0..5000 {
             let size = (i * 73 % 223) as u64;
             v.put_dir_name(100 + i as u64, 5, "dir");
-            level.add(&v, FOLDER | i, size, TOP)?;
+            level.folder(&v, FOLDER | i, size, 1)?;
             expected.push((FOLDER | i, size));
             if i % 3 == 0 {
                 v.put_name(None, 5, "file");
                 let file = (v.rows.len() - 1) as u32;
-                level.add(&v, file, size, TOP)?;
+                level.file(Leaf::new(file, &v.rows[file as usize], size), TOP);
                 expected.push((file, size));
             }
         }
         for pass in 0..2 {
             if pass == 1 {
-                level.add(&v, FOLDER, 500, TOP)?;
+                level.folder(&v, FOLDER, 500, 1)?;
                 expected[0].1 += 500;
             }
             let mut sorted = expected.clone();

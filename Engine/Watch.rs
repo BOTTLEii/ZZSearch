@@ -388,6 +388,105 @@ fn link_names(root: &Path, path: &str, count: usize) -> Result<Vec<String>, &'st
     Ok(names)
 }
 
+// 同一个目录可能同时收到长名和 8.3 别名下的通知。只接受系统返回的目录别名，
+// 目录本身不是重解析点，两个句柄也必须指向同一个对象。无法核对时保留原通知。
+fn directory_alias(root: &Path, prefix: &str) -> Option<String> {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    let short = prefix.rsplit('\\').next()?;
+    if prefix.contains(['*', '?']) || short.encode_utf16().count() > 12 {
+        return None;
+    }
+    let path = root.join(prefix);
+    let full: Vec<_> = format!(r"\\?\{}", path.to_str()?)
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    let mut data = WIN32_FIND_DATAW::default();
+    let found = unsafe { FindFirstFileW(full.as_ptr(), &mut data) };
+    if found == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    unsafe { FindClose(found) };
+    if scan_attributes(data.dwFileAttributes) != Some(true) {
+        return None;
+    }
+    let text =
+        |words: &[u16]| String::from_utf16(&words[..words.iter().position(|&c| c == 0)?]).ok();
+    let name = text(&data.cFileName)?;
+    if !text(&data.cAlternateFileName)?.eq_ignore_ascii_case(short)
+        || name.contains(['\\', '/', ':'])
+        || matches!(name.as_str(), "" | "." | "..")
+    {
+        return None;
+    }
+    let (handle, info) = Identity::open(&path).ok()?;
+    if !info.folder || info.id == 0 {
+        return None;
+    }
+    let (_, other) = Identity::open(&path.with_file_name(&name)).ok()?;
+    (other == info && Identity::read(&handle).ok()? == info).then_some(name)
+}
+
+fn expand_notifications(root: &Path, changes: &mut Changes, permissions: &mut Changes) {
+    // 一次轮询只查有限个不同的前缀，下一批必须重新核对。普通路径不分配。
+    const ALIAS_LIMIT: usize = 64;
+    let mut aliases = HashMap::new();
+    for (security, events) in [(false, changes), (true, permissions)] {
+        let paths: Vec<_> = events.keys().filter(|p| p.contains('~')).cloned().collect();
+        for path in paths {
+            let mut expanded = path.clone();
+            let mut end = path.len();
+            for part in path.rsplit('\\') {
+                let start = end - part.len();
+                if part.contains('~') {
+                    let prefix = &path[..end];
+                    if aliases.len() < ALIAS_LIMIT && !aliases.contains_key(prefix) {
+                        aliases.insert(prefix.to_owned(), directory_alias(root, prefix));
+                    }
+                    if let Some(Some(name)) = aliases.get(prefix) {
+                        expanded.replace_range(start..end, name);
+                    }
+                }
+                end = start.saturating_sub(1);
+            }
+            if path == expanded {
+                continue;
+            }
+            let mut change = events.remove(&path).unwrap();
+            if security && change.id.is_none() {
+                change.renamed = true;
+            }
+            // 若原来有字面同名的目录被删除，短名可能刚被复用。名称刷新必须同时清掉旧槽位。
+            if !security && change.renamed {
+                let leaf = path.rsplit('\\').next().unwrap();
+                let (dir, actual) = expanded.rsplit_once('\\').unwrap_or(("", &expanded));
+                if leaf != actual {
+                    let old = if dir.is_empty() {
+                        leaf.to_owned()
+                    } else {
+                        format!(r"{dir}\{leaf}")
+                    };
+                    events.insert(
+                        old,
+                        Change {
+                            renamed: true,
+                            ..Default::default()
+                        },
+                    );
+                }
+            }
+            // 两种写法合并后不再视为单次新增，编号不同仍须整卷复查。
+            events
+                .entry(expanded)
+                .and_modify(|old| {
+                    old.renamed |= change.renamed || old.id != change.id;
+                    old.added = false;
+                })
+                .or_insert(change);
+        }
+    }
+}
+
 impl Watch {
     pub(super) fn new(root: &Path) -> io::Result<Self> {
         let files = Subscription::new(
@@ -663,6 +762,7 @@ impl Watch {
         }
         // 同一批里可能刚创建了目录和文件。先让名称和子树就位，再按安全通知的编号核对。
         // 保留名称事件用于判断祖先冲突，刷新出错时也不能继续复用旧的权限。
+        expand_notifications(root, &mut self.changes, &mut self.permissions);
         let changes = std::mem::take(&mut self.changes);
         let refreshed = self.apply_changes(v, root, &changes);
         self.changes = changes;
@@ -958,6 +1058,124 @@ impl Watch {
     }
 }
 
+#[cfg(test)]
+fn alternate_component(root: &Path, name: &str) -> Option<String> {
+    let path = root.join(name);
+    let wide: Vec<_> = path.to_str()?.encode_utf16().chain([0]).collect();
+    let mut buf = [0; 1024];
+    let n =
+        unsafe { GetShortPathNameW(wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    if n == 0 || n >= buf.len() {
+        return None;
+    }
+    let short = String::from_utf16(&buf[..n]).ok()?;
+    let alias = short.rsplit('\\').next()?;
+    (alias != name && alias.contains('~')).then(|| alias.to_owned())
+}
+
+#[test]
+fn directory_alias_notifications_follow_real_names_and_conflicts() -> io::Result<()> {
+    let root = std::env::temp_dir().join(format!("ZZAlias-{}", std::process::id()));
+    fs::create_dir(&root)?;
+    let result = (|| -> io::Result<()> {
+        let long = "Long Test Directory 12345";
+        let regular = "Plain~9";
+        fs::create_dir(root.join(long))?;
+        fs::create_dir(root.join(regular))?;
+        fs::write(root.join("outside.txt"), b"outside")?;
+        fs::write(root.join(regular).join("ordinary.txt"), b"test")?;
+        let mut w = Watch::new(&root)?;
+        let mut v = Volume::walk('C', root.clone(), "目录别名".into());
+        w.index(&v);
+        let epoch = w.access_epoch;
+        assert!(directory_alias(&root, regular).is_none());
+        let ordinary = format!(r"{regular}\ordinary.txt");
+        let security = |id| Change {
+            id: Some(id),
+            ..Default::default()
+        };
+        let ordinary_id = Watch::single_entry(&root.join(&ordinary)).unwrap().1;
+        w.permissions
+            .insert(ordinary.clone(), security(ordinary_id));
+        w.apply(&mut v, &root)?;
+        assert_eq!(epoch, v.scan_access);
+        assert!(w.file_slot(&v, &ordinary).is_some());
+        // 部分卷禁用了 8.3 名称，此时仍验证普通波浪号目录。
+        let Some(alias) = alternate_component(&root, long) else {
+            return Ok(());
+        };
+        assert_eq!(directory_alias(&root, &alias).as_deref(), Some(long));
+        let child = format!(r"{long}\file.txt");
+        let other = format!(r"{alias}\file.txt");
+        fs::write(root.join(&child), b"x")?;
+        let id = Watch::single_entry(&root.join(&child)).unwrap().1;
+        let added = Change {
+            added: true,
+            renamed: true,
+            id: Some(id),
+        };
+        let outside = w.file_slot(&v, "outside.txt").unwrap() as usize;
+        let old = v.rows[outside].revision;
+        w.changes.insert(other.clone(), added);
+        w.permissions.insert(other.clone(), security(id));
+        w.apply(&mut v, &root)?;
+        assert_eq!(epoch, v.scan_access, "{:?}", w.rechecks);
+        assert_eq!(old, v.rows[outside].revision);
+        let i = w.file_slot(&v, &child).unwrap() as usize;
+        let revision = v.rows[i].revision;
+        w.permissions.insert(other.clone(), security(id));
+        w.apply(&mut v, &root)?;
+        assert_eq!(epoch, v.scan_access);
+        assert_ne!(v.rows[i].revision, revision);
+        w.permissions.insert(other.clone(), security(id));
+        w.permissions.insert(child.clone(), security(id + 1));
+        w.apply(&mut v, &root)?;
+        assert_ne!(epoch, v.scan_access);
+        assert_eq!(w.rechecks, (1, "安全通知身份冲突"));
+        let changed = v.scan_access;
+        w.permissions.insert(other.clone(), Change::default());
+        w.apply(&mut v, &root)?;
+        assert_ne!(changed, v.scan_access);
+        assert_eq!(w.rechecks, (2, "安全通知身份冲突"));
+        let changed = v.scan_access;
+        w.permissions.insert(other.clone(), security(id ^ 1));
+        w.apply(&mut v, &root)?;
+        assert_ne!(changed, v.scan_access);
+        assert_eq!(w.rechecks, (3, "编号或名称冲突"));
+        fs::create_dir(root.join(long).join("Nested Second Directory"))?;
+        if let Some(nested) = alternate_component(&root.join(long), "Nested Second Directory") {
+            let mut paths = Changes::new();
+            let full = format!(r"{long}\Nested Second Directory\test");
+            paths.insert(format!(r"{alias}\{nested}\test"), added);
+            paths.insert(full.clone(), security(id));
+            expand_notifications(&root, &mut paths, &mut Changes::new());
+            assert_eq!(paths.len(), 1);
+            assert!(paths[&full].renamed && !paths[&full].added);
+        }
+        // 同名短目录被删除后，别名可能被新目录复用。两种名称都要参与刷新。
+        let mut changes = Changes::from([(alias.clone(), added)]);
+        expand_notifications(&root, &mut changes, &mut Changes::new());
+        assert!(changes[&alias].renamed && !changes[&alias].added);
+        assert!(changes[long].added);
+        fs::remove_file(root.join(child))?;
+        w.changes.insert(
+            other,
+            Change {
+                renamed: true,
+                ..Default::default()
+            },
+        );
+        w.apply(&mut v, &root)?;
+        assert!(w.file_slot(&v, &format!(r"{long}\file.txt")).is_none());
+        assert!(w
+            .file_slot(&v, &format!(r"{regular}\ordinary.txt"))
+            .is_some());
+        Ok(())
+    })();
+    fs::remove_dir_all(root)?;
+    result
+}
+
 #[test]
 fn extended_security_notification_requires_one_identity() -> io::Result<()> {
     let mut changes = Changes::new();
@@ -1027,7 +1245,11 @@ fn scan_matches_disk_links() -> io::Result<()> {
         fs::write(&source, "data")?;
         fs::hard_link(&source, root.join("别名.txt"))?;
         symlink_file(&source, root.join("文件链接.txt"))?;
-        symlink_dir(&root, root.join("目录循环"))?;
+        let link = "Directory Loop 目录循环";
+        symlink_dir(&root, root.join(link))?;
+        if let Some(short) = alternate_component(&root, link) {
+            assert!(directory_alias(&root, &short).is_none());
+        }
         let mut expected = Vec::new();
         for entry in fs::read_dir(&root)? {
             let entry = entry?;

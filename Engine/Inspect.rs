@@ -30,6 +30,7 @@ struct Comparison {
 struct Buffers {
     parent: Option<(PathBuf, File)>,
     name: Vec<u16>,
+    loaded: Option<Key>,
     left: Vec<u8>,
     right: Vec<u8>,
 }
@@ -102,18 +103,43 @@ impl Comparison {
             return None;
         }
         let n = (a.len - self.offset).min(1024 * 1024) as usize;
-        let left = buffer(&mut buffers.left, n);
-        let right = buffer(&mut buffers.right, n);
-        if n > 0
-            && (a.file.seek_read(left, self.offset).ok()? != n
-                || b.file.seek_read(right, self.offset).ok()? != n
-                || left != right)
-        {
-            return None;
+        if n > 0 {
+            // 只复用本批完整读取的候选。跨批续查或仅采样时，按当前位置重新读取。
+            let left = if buffers.loaded == Some(key) {
+                &buffers.left[self.offset as usize..][..n]
+            } else {
+                let bytes = buffer(&mut buffers.left, n);
+                if a.file.seek_read(bytes, self.offset).ok()? != n {
+                    return None;
+                }
+                &*bytes
+            };
+            let right = buffer(&mut buffers.right, n);
+            if b.file.seek_read(right, self.offset).ok()? != n || left != right {
+                return None;
+            }
         }
         self.offset += n as u64;
         Some(self.offset == a.len)
     }
+}
+
+// 每段 128 字节按有符号数取较小值。全为 1..=127 时没有零字节，
+// 且每个字符都是单字节。第一段需要常规校验的起点必在字符边界。
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn after_ascii_blocks(mut bytes: &[u8]) -> &[u8] {
+    use std::arch::x86_64::*;
+    while let Some((block, rest)) = bytes.split_first_chunk::<128>() {
+        // 完整的 128 字节按值读取，无对齐要求，所有位模式均有效。
+        let [a, b, c, d] = unsafe { std::mem::transmute::<[u8; 128], [__m256i; 4]>(*block) };
+        let smallest = _mm256_min_epi8(_mm256_min_epi8(a, b), _mm256_min_epi8(c, d));
+        if _mm256_movemask_epi8(_mm256_cmpgt_epi8(smallest, _mm256_setzero_si256())) != -1 {
+            break;
+        }
+        bytes = rest;
+    }
+    bytes
 }
 
 fn text_matches(bytes: &[u8], re: &regex::bytes::Regex, scratch: &mut Vec<u8>) -> bool {
@@ -168,8 +194,18 @@ fn text_matches(bytes: &[u8], re: &regex::bytes::Regex, scratch: &mut Vec<u8>) -
         // CP_UTF8 严格转换已校验完整输入，Unicode 字面量可直接在有效字节区间匹配。
         return n > 0 && re.is_match(&text[..n as usize]);
     }
-    // 普通文件仍须整篇为有效的 UTF-8。没有候选命中时省掉再次遍历。
-    memchr::memchr(0, bytes).is_none() && re.is_match(bytes) && std::str::from_utf8(bytes).is_ok()
+    // 仅缩小零字节和 UTF-8 校验范围。关键词仍在完整文件内匹配，未命中时免去编码校验。
+    #[cfg(target_arch = "x86_64")]
+    let pending = if bytes.len() >= 128 && std::arch::is_x86_feature_detected!("avx2") {
+        unsafe { after_ascii_blocks(bytes) }
+    } else {
+        bytes
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let pending = bytes;
+    memchr::memchr(0, pending).is_none()
+        && re.is_match(bytes)
+        && simdutf8::compat::from_utf8(pending).is_ok()
 }
 
 impl Inspection {
@@ -232,10 +268,14 @@ impl Inspection {
         if identity.is_some_and(|n| n != id.1) {
             return None;
         }
+        // 同一文件的其他硬链接已通过筛选，当前路径仍先核对句柄和文件编号。
+        if filters.duplicates && self.seen.contains(&id) {
+            return None;
+        }
         if filters.content.is_some() && len > MAX_BYTES {
             return None;
         }
-        let length = if filters.content.is_some() {
+        let length = if filters.content.is_some() || len <= 2 * SAMPLE as u64 {
             len
         } else {
             len.min(SAMPLE as u64)
@@ -243,6 +283,7 @@ impl Inspection {
         if length > LARGE_BYTES && !claim_large() {
             return None;
         }
+        buffers.loaded = None;
         let bytes = buffer(&mut buffers.left, length as usize);
         file.read_exact(bytes).ok()?;
         if filters
@@ -258,7 +299,7 @@ impl Inspection {
         // 同头同长的文件常见于模板和导出文件。再取末尾的不重叠部分，仍逐字节确认重复项。
         let head = &bytes[..bytes.len().min(SAMPLE)];
         let tail = (len - head.len() as u64).min(SAMPLE as u64) as usize;
-        let last = if filters.content.is_some() {
+        let last = if length == len {
             &bytes[bytes.len() - tail..]
         } else {
             use std::os::windows::fs::FileExt;
@@ -268,9 +309,8 @@ impl Inspection {
             }
             &*last
         };
-        if !self.seen.insert(id) {
-            return None;
-        }
+        self.seen.insert(id);
+        buffers.loaded = (length == len).then_some(key);
         let bucket = (len, digest((head, last)));
         self.pending = Some(Comparison {
             bucket,
@@ -398,6 +438,24 @@ fn live_filters_and_encoding() -> io::Result<()> {
     let mut broken_utf8 = "资料 a/b".as_bytes().to_vec();
     broken_utf8.push(0xff);
     assert!(!matches(&broken_utf8));
+    // 跨过向量边界的完整多字节字符应当命中，命中词后的零字节和无效编码仍须拒绝。
+    for offset in [63, 64, 127, 128, 255, 512, 4095] {
+        let mut text = vec![b'x'; offset];
+        text.extend("📁资料 a/B".as_bytes());
+        assert!(matches(&text));
+        for suffix in [
+            &[0][..],
+            &[0xc0, 0xaf],
+            &[0xed, 0xa0, 0x80],
+            &[0xf0, 0x9f, 0x92],
+        ] {
+            let mut invalid = text.clone();
+            invalid.extend(suffix);
+            assert!(!matches(&invalid));
+        }
+        text[offset - 1] = 0;
+        assert!(!matches(&text));
+    }
     let mut broken_utf16 = bytes.clone();
     broken_utf16.extend(0xdc00_u16.to_le_bytes());
     assert!(!matches(&broken_utf16));
@@ -478,6 +536,31 @@ fn live_reads_keep_exact_lengths_and_verify_duplicate_tails() -> io::Result<()> 
                 expected.iter().map(|s| root.join(s)).collect::<Vec<_>>(),
                 "{q}"
             );
+        }
+        // 第一段完全相同。跨批同长度改写并还原修改时间，续查必须读取磁盘上的第二段。
+        let query = Query::new("content:needle dupe:")?;
+        let v = &index.volumes[0];
+        let key = |i: usize| Key::new(v.letter as u8, i as u32, v.rows[i].revision);
+        let mut scan = Inspection::default();
+        let mut buffers = Buffers::default();
+        for i in 0..2 {
+            assert!(scan
+                .inspect(&index, key(i), &query.1, &mut buffers, || true)
+                .is_none());
+        }
+        assert_eq!(scan.pending.as_ref().unwrap().offset, 1024 * 1024);
+        let b = root.join("b");
+        let modified = fs::metadata(&b)?.modified()?;
+        let mut changed = fs::read(&b)?;
+        changed[1024 * 1024 + 100] ^= 1;
+        fs::write(&b, &changed)?;
+        File::options()
+            .write(true)
+            .open(&b)?
+            .set_modified(modified)?;
+        let mut next = Buffers::default();
+        while scan.pending.is_some() {
+            assert!(scan.resume(&index, key(1), &mut next).is_none());
         }
         Ok(())
     });
