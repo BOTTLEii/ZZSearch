@@ -83,7 +83,7 @@ static partial class Service {
     [DllImport("advapi32")] static extern bool QueryServiceStatusEx(IntPtr h,int level,[Out] uint[] status,int size,out int needed);
     static void Verify(NamedPipeClientStream pipe) {
 #if PORTABLE
-        if(!UsingService){VerifyChild(pipe);return;}
+        if(!UsingService){VerifyLocal(pipe);return;}
 #endif
         IntPtr manager = OpenSCManager(null,null,1), svc=IntPtr.Zero;
         try {
@@ -537,7 +537,7 @@ partial class Search {
     string mode="always";
     const int WatchMs=250;
 #if PORTABLE
-    // 临时索引进程已启动，首次连接和窗口构造可并行。只交给首次非刷新查询。
+    // 本地索引已启动，首次连接和窗口构造可并行。只交给首次非刷新查询。
     static Task<object[][]> startupVolumes;
 #endif
     readonly System.Windows.Threading.DispatcherTimer timer=new System.Windows.Threading.DispatcherTimer{Interval=TimeSpan.FromMilliseconds(WatchMs)};
@@ -2039,7 +2039,7 @@ partial class Search {
                 }
 #if ISOLATED_TEST
                 if(args.Contains("--location-stress")){
-                    if(Service.UsingService)throw new Exception("位置压测仅支持隔离的临时索引进程");
+                    if(Service.UsingService)throw new Exception("位置压测仅支持隔离的本地索引");
                     using(var report=new StreamWriter("LocationStress.log",false,Encoding.UTF8)){
                         report.AutoFlush=true;
                         report.WriteLine("index="+(Service.Scanning?"scan":"fast"));

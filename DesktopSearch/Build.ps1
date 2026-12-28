@@ -23,6 +23,8 @@ try {
             $features=if($IsolatedTest){@('--features','isolated-test')}else{@()}
             cargo build @features --locked --offline --profile portable --manifest-path $manifest --bin ZZIndexService
             if($LASTEXITCODE){throw 'Portable index build failed.'}
+            cargo rustc @features --features in-process --locked --offline --profile portable --manifest-path $manifest --lib --crate-type cdylib
+            if($LASTEXITCODE){throw 'In-process index build failed.'}
         }finally{$env:CARGO_ENCODED_RUSTFLAGS=$original}
         $dir=Join-Path $meta.target_directory 'portable'
         function Compress-PortableResource([string]$Name,[byte[]]$Bytes,[int]$Start=0,[int]$Count=$Bytes.Length){
@@ -33,6 +35,8 @@ try {
             }finally{$out.Dispose()}
         }
         Compress-PortableResource 'Index' ([IO.File]::ReadAllBytes((Join-Path $dir 'ZZIndexService.exe')))
+        $library=Join-Path $dir 'zz_file_index.dll'
+        Compress-PortableResource 'LocalIndex' ([IO.File]::ReadAllBytes($library))
         $licenses=foreach($pkg in $meta.packages){
             if($pkg.name -eq 'zz_file_index'){continue}
             $path=Split-Path $pkg.manifest_path
@@ -58,7 +62,7 @@ try {
         $candidate=Join-Path $stage ([IO.Path]::GetFileName($output))
         $build=@("/out:$candidate",'/define:PORTABLE','/main:Service','Portable.cs','ServiceSetup.cs',
             '/reference:System.ServiceProcess.dll',
-            "/resource:$dir\Index.gz,Index.gz","/resource:$dir\Licenses.gz,Licenses.gz")
+            "/resource:$dir\Index.gz,Index.gz","/resource:$dir\LocalIndex.gz,LocalIndex.gz","/resource:$dir\Licenses.gz,Licenses.gz")
         $expectedVersion=$null
         $parts=4
         & "$PSScriptRoot\BuildConvert.ps1" $dir ([ref]$expectedVersion) $Version $parts

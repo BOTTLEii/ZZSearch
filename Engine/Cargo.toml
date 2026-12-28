@@ -22,6 +22,7 @@ path = "Client.rs"
 
 [features]
 isolated-test = []
+in-process = []
 
 [profile.portable]
 inherits = "release"

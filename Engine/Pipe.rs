@@ -776,6 +776,17 @@ enum Backend {
     Installed(PathBuf),
     Portable { pid: u32, scan_only: bool },
 }
+// 窗口在专用线程调用此入口。复用本地管道协议和进程号核验，收到关闭命令后再返回。
+#[cfg(feature = "in-process")]
+#[no_mangle]
+pub extern "system" fn zz_search_index(high: u64, low: u64, scan: i32) -> i32 {
+    let nonce = format!("{high:016x}{low:016x}");
+    match portable(std::process::id(), &nonce, scan != 0) {
+        Ok(()) => 0,
+        Err(e) => e.raw_os_error().unwrap_or(13),
+    }
+}
+
 // 免安装版只接受启动它的窗口进程，窗口意外退出时也结束本次索引。
 pub fn portable(pid: u32, nonce: &str, scan_only: bool) -> io::Result<()> {
     use windows_sys::Win32::System::Threading::{

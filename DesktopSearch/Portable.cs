@@ -7,13 +7,13 @@ using System.IO.Pipes;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
+using System.Security.Principal;
 using System.Text;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 #if ISOLATED_TEST
 using System.Security.AccessControl;
-using System.Security.Principal;
 using System.Windows.Input;
 #endif
 
@@ -50,20 +50,28 @@ static partial class Service {
     static readonly string nonce=Guid.NewGuid().ToString("N");
     static string PipeName {get{return UsingService?ServiceName+".v1":"ZZSearch.Portable."+nonce;}}
     static Process engine;
+    static Task<int> localIndex;
+    static readonly int windowPid=CurrentPid();
+    static int CurrentPid(){
+        using(var current=Process.GetCurrentProcess())return current.Id;
+    }
     static string choice="service";
     internal const string Preferences=@"Software\ZZSearch\Standalone"+suffix;
     internal static string ClearOnExit;
     internal static bool UsingService {get{return choice=="service";}}
     internal static bool Scanning {get{return choice=="scan";}}
+    internal static bool InProcess {get{return localIndex!=null;}}
 
-    static void VerifyChild(NamedPipeClientStream pipe){
+    static void VerifyLocal(NamedPipeClientStream pipe){
         uint pid;
-        if(engine==null || engine.HasExited || !GetNamedPipeServerProcessId(pipe.SafePipeHandle,out pid) || pid!=engine.Id)
-            throw new IOException("无法连接本窗口的索引进程，请重新打开程序。");
+        int expected=localIndex!=null && !localIndex.IsCompleted?windowPid:
+            engine!=null && !engine.HasExited?engine.Id:0;
+        if(expected==0 || !GetNamedPipeServerProcessId(pipe.SafePipeHandle,out pid) || pid!=expected)
+            throw new IOException("无法连接本窗口的索引引擎，请重新打开程序。");
     }
     // 只保留一个解压块和嵌入资源的摘要，避免启动时在大对象堆上复制整个索引程序。
-    static byte[] WriteIndex(Stream output){
-        using(var stream=typeof(Service).Assembly.GetManifestResourceStream("Index.gz"))
+    static byte[] WriteIndex(Stream output,string resource="Index.gz"){
+        using(var stream=typeof(Service).Assembly.GetManifestResourceStream(resource))
         using(var zip=new GZipStream(stream,CompressionMode.Decompress))
         using(var hash=new SHA256Cng()){
             byte[] block=new byte[64*1024];
@@ -94,33 +102,78 @@ static partial class Service {
         if(written)File.Delete(file);
         RemoveEmpty(folder);
     }
+    [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)]
+    static extern IntPtr LoadLibraryEx(string file,IntPtr reserved,uint flags);
+    [DllImport("kernel32.dll",ExactSpelling=true,SetLastError=true)]
+    static extern IntPtr GetProcAddress(IntPtr module,string name);
+    [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+    delegate int RunIndex(ulong high,ulong low,int scan);
+
+    static RunIndex LoadIndex(string file){
+        if((File.GetAttributes(file)&FileAttributes.ReparsePoint)!=0)throw new IOException("本地索引库路径无效。");
+        using(var hash=new SHA256Cng())
+        using(var check=File.OpenRead(file)){
+            if(BitConverter.ToString(hash.ComputeHash(check)).Replace("-","")!=LocalIndexDigest)
+                throw new InvalidDataException("本地索引库校验失败："+file);
+            // 持有只读句柄直到加载完成。依赖仅从系统目录解析，避免搜索当前工作目录。
+            const uint LoadLibrarySearchSystem32=0x800;
+            var module=LoadLibraryEx(file,IntPtr.Zero,LoadLibrarySearchSystem32);
+            if(module==IntPtr.Zero)throw new Win32Exception(Marshal.GetLastWin32Error());
+            var entry=GetProcAddress(module,"zz_search_index");
+            if(entry==IntPtr.Zero)throw new Win32Exception(Marshal.GetLastWin32Error());
+            // 引擎的计算线程池可能晚于管道线程退出，模块由系统在进程结束时统一卸载。
+            return (RunIndex)Marshal.GetDelegateForFunctionPointer(entry,typeof(RunIndex));
+        }
+    }
+    static void StartLocal(bool admin){
+        // 提权窗口不加载用户可写目录里的库。按内容命名，让并行窗口复用已校验的同一版本。
+        string root=admin?programFiles:Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        string dir=Path.Combine(root,"ZZSearch.Engine"+suffix);
+        Directory.CreateDirectory(dir);
+        CheckDirectory(dir);
+        string file=Path.Combine(dir,LocalIndexDigest+".dll");
+        if(!File.Exists(file)){
+            string temp=Path.Combine(dir,nonce+".tmp");
+            bool written=false;
+            try{
+                using(var output=new FileStream(temp,FileMode.CreateNew,FileAccess.Write,FileShare.None)){
+                    written=true;
+                    WriteIndex(output,"LocalIndex.gz");
+                }
+                try{File.Move(temp,file);written=false;}
+                catch(IOException){if(!File.Exists(file))throw;}
+            }finally{if(written)File.Delete(temp);}
+        }
+        var run=LoadIndex(file);
+        ulong high=Convert.ToUInt64(nonce.Substring(0,16),16),low=Convert.ToUInt64(nonce.Substring(16),16);
+        localIndex=Task.Factory.StartNew(()=>run(high,low,Scanning?1:0),
+            System.Threading.CancellationToken.None,TaskCreationOptions.LongRunning,TaskScheduler.Default);
+    }
     static Process Launch(string file,byte[] expected){
         using(var hash=new SHA256Cng())
         using(var check=new FileStream(file,FileMode.Open,FileAccess.Read,FileShare.Read,64*1024,FileOptions.SequentialScan)){
             if(!hash.ComputeHash(check).SequenceEqual(expected))throw new InvalidDataException("索引程序校验失败");
-            using(var current=Process.GetCurrentProcess()){
-                var start=new ProcessStartInfo(file,"--portable "+current.Id+" "+nonce+" "+choice){
-                    UseShellExecute=choice=="fast",WorkingDirectory=Environment.SystemDirectory
-                };
-                if(choice=="fast")start.Verb="runas";
-                return Process.Start(start);
-            }
+            return Process.Start(new ProcessStartInfo(file,"--portable "+windowPid+" "+nonce+" fast"){
+                UseShellExecute=true,WorkingDirectory=Environment.SystemDirectory,Verb="runas"
+            });
         }
     }
     static void Stop(){
-        if(engine==null)return;
+        if(localIndex==null && engine==null)return;
         using(engine){
-            if(engine.HasExited)return;
-            // 索引进程在关闭前写入尚未保存的快照，异常中断时也会监视父进程的退出。
-            var closing=Task.Run(()=>Call<bool>(13,""));
+            if(engine!=null && engine.HasExited)return;
+            // 仍通过关闭命令保存快照，等待管道线程退出后才能清理缓存。
             try{
-                if(!closing.Wait(15000))throw new TimeoutException("保存索引超时。");
+                if(localIndex==null || !localIndex.IsCompleted){
+                    var closing=Task.Run(()=>Call<bool>(13,""));
+                    if(!closing.Wait(15000))throw new TimeoutException("保存索引超时。");
+                }
             }catch(AggregateException e){throw e.GetBaseException();}
             finally{
-                if(!engine.WaitForExit(3000) && choice=="scan"){
-                    engine.Kill();
-                    engine.WaitForExit();
-                }
+                if(localIndex!=null){
+                    if(!localIndex.Wait(3000))throw new TimeoutException("本地索引未能及时退出。");
+                    if(localIndex.Result!=0)throw new Win32Exception(localIndex.Result);
+                }else engine.WaitForExit(3000);
             }
         }
     }
@@ -165,18 +218,23 @@ static partial class Service {
         string file=Path.Combine(folder,"ZZPortableIndex.exe");
         bool created=false,written=false;
         try{
+            bool admin;
+            using(var user=WindowsIdentity.GetCurrent())
+                admin=new WindowsPrincipal(user).IsInRole(WindowsBuiltInRole.Administrator);
             if(!test && args.Contains("--space-local"))choice="scan";
             // 显式试用随包引擎时保留后台服务和它的缓存，授权失败沿用原有扫描回退。
             else if(args.Contains("--local-fast"))choice="fast";
             else if(test && !args.Contains("--auto-check")){
                 choice=args.Contains("--service")?"service":args.Contains("--fast")?"fast":"scan";
                 if(UsingService && !Running)throw new IOException("测试服务未运行");
-            }else if(!ServiceAvailable())choice="fast";
+            }else if(!ServiceAvailable())choice=admin?"fast":"scan";
+            // 只有普通权限窗口显式要求极速模式时，才单独提权，避免提高整个窗口的权限。
+            bool elevate=choice=="fast" && !admin;
 #if ISOLATED_TEST
             int refusal=test && args.Contains("--cancel-check")?1223:test && args.Contains("--denied-check")?5:0;
-            if(refusal!=0)choice="fast";
+            if(refusal!=0){choice="fast";elevate=true;}
 #endif
-            if(!UsingService){
+            if(elevate){
                 byte[] expected=Extract(folder,file,ref created,ref written);
                 try{
 #if ISOLATED_TEST
@@ -185,11 +243,11 @@ static partial class Service {
                     engine=Launch(file,expected);
                 }catch(Win32Exception e){
                     // 仅在请求提权被取消或拒绝时回退，程序内容校验失败必须终止。
-                    if(choice!="fast" || (!Cancelled(e) && e.NativeErrorCode!=5))throw;
+                    if(!Cancelled(e) && e.NativeErrorCode!=5)throw;
                     choice="scan";
-                    engine=Launch(file,expected);
                 }
             }
+            if(!UsingService && engine==null)StartLocal(admin);
             return Search.Main(args);
         }finally{
             try{Stop();}finally{
@@ -218,6 +276,9 @@ static partial class Service {
             using(var hash=SHA256.Create())
             using(var copy=File.OpenRead(file))
                 if(!hash.ComputeHash(copy).SequenceEqual(expected))throw new Exception("临时文件被覆盖");
+            // 服务程序也来自可信资源，但不能当作进程内索引库加载。
+            try{LoadIndex(file);throw new Exception("未阻止加载与内嵌索引库不一致的文件");}
+            catch(InvalidDataException){}
             // 改动预期值，文件本身保持原样。
             expected[0]^=1;
             try{engine=Launch(file,expected);throw new Exception("未阻止校验失败的索引程序");}
@@ -237,6 +298,9 @@ static partial class Service {
         return 0;
     }
     internal static long EnginePrivateMiB(){
+        if(localIndex!=null){
+            using(var current=Process.GetCurrentProcess())return current.PrivateMemorySize64/1048576;
+        }
         if(engine==null)return 0;
         engine.Refresh();
         return engine.PrivateMemorySize64/1048576;
@@ -1107,6 +1171,8 @@ partial class Search {
                     log.AutoFlush=true;
                     log.WriteLine(Service.CheckTaskbarIcon(win));
                     log.WriteLine("index="+(Service.Scanning?"scan":Service.UsingService?"service":"fast"));
+                    log.WriteLine("in_process="+Service.InProcess);
+                    if(Service.Scanning && !Service.InProcess)throw new IOException("目录扫描未在窗口进程内运行");
 #if ISOLATED_TEST
                     if(Environment.GetCommandLineArgs().Any(a=>a=="--cancel-check" || a=="--denied-check") && !Service.Scanning)
                         throw new IOException("取消或拒绝授权后未回退到目录扫描");

@@ -10,7 +10,7 @@ if($Version){
 $publisher = 'BOTTLE'
 $details = [ordered]@{
     ProductName = 'ZZSearch'
-    FileDescription = 'ZZSearch 文件搜索工具'
+    FileDescription = 'ZZSearch'
     FileVersion = $productVersion.ToString(4)
     ProductVersion = $productVersion.ToString(4)
     CompanyName = $publisher
@@ -63,6 +63,7 @@ using System.Reflection;
 [assembly: AssemblyVersion("$productVersion")]
 [assembly: AssemblyMetadata("Author", "$publisher")]
 static partial class Service {
+    const string LocalIndexDigest="$((Get-FileHash -LiteralPath "$desktop\zz_file_index.dll" -Algorithm SHA256).Hash)";
     const int ConverterLength=$($converter.Length);
     const int ConverterParts=$Parts;
     const string ConverterDigest="$digest";
