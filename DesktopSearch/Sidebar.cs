@@ -24,7 +24,7 @@ partial class Search {
     static string LocationSetting(string app){
         return "Location-"+(app==Locations.Browser?"浏览器下载":app);
     }
-    const int SidebarRange=64;
+    const int SidebarRange=256;
     int sidebarOffset;
     double sidebarDefault;
     void SetupSplitter(){

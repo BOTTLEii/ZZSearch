@@ -336,14 +336,23 @@ partial class Search {
             layout(1384,760);
         };
         drag(-500);
-        check(Math.Abs(column.ActualWidth-standard-64)<1 && sidebarOffset==64,"splitter_left");
+        check(Math.Abs(column.ActualWidth-standard-256)<1 && sidebarOffset==256,"splitter_left");
+        // 等待 DataGrid 按拖动后的可用宽度重新分配各列。
+        await Task.Delay(50);layout(1384,760);
+        check(grid.Columns.Sum(c=>c.ActualWidth)<=grid.ActualWidth+1,"splitter_columns");
+        SaveLayout(root,"Preview-wide-sidebar");
         drag(500);
-        check(Math.Abs(column.ActualWidth-standard+64)<1 && sidebarOffset==-64,"splitter_right");
-        drag(-96);
+        check(column.ActualWidth==166 && sidebarOffset==166-standard && body.ActualWidth>=130,"splitter_right");
+        splitter.RaiseEvent(new MouseButtonEventArgs(Mouse.PrimaryDevice,Environment.TickCount,MouseButton.Left){RoutedEvent=Control.MouseDoubleClickEvent});
+        layout(1384,760);
+        check(column.ActualWidth==standard && sidebarOffset==0,"splitter_reset");
+        drag(-200);
+        layout(940,550);
+        check(splitter.IsEnabled && grid.ActualWidth>=590 && column.ActualWidth==column.MaxWidth && sidebarOffset==200,"splitter_limited");
         layout(804,350);
         check(!splitter.IsEnabled && grid.ActualWidth>=590 && body.ActualWidth>=130,"splitter_compact");
         layout(1384,760);
-        check(Math.Abs(column.ActualWidth-standard-32)<1 && grid.SelectedIndex==0 && image.Source!=null,"splitter_restore");
+        check(Math.Abs(column.ActualWidth-standard-200)<1 && grid.SelectedIndex==0 && image.Source!=null,"splitter_restore");
         File.Delete(photo);
         check(image.Source!=null,"released");
         File.WriteAllText(file,"最后一项");
@@ -387,7 +396,7 @@ partial class Search {
             sidebarOffset=0;
             enable.IsChecked=true;
             ReadSettings();
-            check(enable.IsChecked==false && sidebarOffset==32,"settings");
+            check(enable.IsChecked==false && sidebarOffset==200,"settings");
             FitWindow(new Size(1920,1040));
             RememberWindowSize(new Size(1280,720));
             var restored=new Search{settingsKey=sandbox};

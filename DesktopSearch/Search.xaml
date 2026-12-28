@@ -40,8 +40,6 @@
   <SolidColorBrush x:Key="Match" Color="#F1C40F"/>
   <SolidColorBrush x:Key="MatchInk" Color="#1A1A2E"/>
   <SolidColorBrush x:Key="OnAccent" Color="#FFFFFF"/>
-  <SolidColorBrush x:Key="Moss" Color="#2ECC71"/>
-  <SolidColorBrush x:Key="Teal" Color="#4EA8DE"/>
   <FontFamily x:Key="BodyFont">Inter, Arial, Microsoft YaHei UI</FontFamily>
   <sys:Double x:Key="BodySize">14</sys:Double>
   <sys:Double x:Key="LineHeight">34</sys:Double>
@@ -540,22 +538,8 @@
    <Border Background="{DynamicResource Surface}" CornerRadius="{DynamicResource Radius}"/>
    <Grid VerticalAlignment="Center" Margin="10">
     <Grid.RowDefinitions><RowDefinition Height="*" MaxHeight="94"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
-    <Viewbox StretchDirection="DownOnly" Visibility="{Binding Visibility,ElementName=Examples}">
-      <Canvas Width="240" Height="94">
-       <Path Stroke="{DynamicResource Ink}" StrokeThickness="4" StrokeLineJoin="Round" Fill="{DynamicResource Band}" Data="M66,68 L60,21 H95 L104,30 H143 L149,72 H68Z"/>
-       <Path Stroke="{DynamicResource Ink}" StrokeThickness="3" Fill="White" Data="M76,48 V13 L116,6 L129,17 V43Z M116,6 L117,19 L129,17"/>
-       <Path Stroke="{DynamicResource Ink}" StrokeThickness="3" Data="M84,22 L108,18 M84,30 L102,27"/>
-       <Path Stroke="{DynamicResource Ink}" StrokeThickness="4" Fill="{DynamicResource Band}" StrokeLineJoin="Round" Data="M68,73 L80,38 H157 L145,73Z"/>
-       <Path Fill="#E99716" Data="M72,70 L84,61 H145 L142,70Z"/>
-       <Path Stroke="{DynamicResource Ink}" StrokeThickness="4" Fill="{DynamicResource Red}" StrokeLineJoin="Round" Data="M160,58 L171,49 L195,76 Q199,82 193,87 Q187,92 182,87Z"/>
-       <Ellipse Canvas.Left="111" Canvas.Top="6" Width="65" Height="65" Stroke="{DynamicResource Ink}" StrokeThickness="4" Fill="{DynamicResource Red}"/>
-       <Ellipse Canvas.Left="120" Canvas.Top="15" Width="47" Height="47" Stroke="{DynamicResource Ink}" StrokeThickness="3" Fill="{DynamicResource Teal}"/>
-       <Path Fill="#96E1FA" Data="M123,38 A20,20 0 0 1 161,29 L133,56 Q123,49 123,38Z"/>
-       <Path Stroke="White" StrokeThickness="5" StrokeStartLineCap="Round" StrokeEndLineCap="Round" Data="M131,35 Q133,28 141,26"/>
-       <Path Stroke="{DynamicResource Ink}" StrokeThickness="3" Fill="{DynamicResource Moss}" Data="M48,43 L52,52 L60,55 L52,59 L48,68 L44,59 L35,55 L44,52Z"/>
-       <Path Stroke="{DynamicResource Ink}" StrokeThickness="3" Fill="{DynamicResource Band}" Data="M193,13 L196,21 L204,24 L196,28 L193,36 L190,28 L182,24 L190,21Z"/>
-      </Canvas>
-    </Viewbox>
+    <Image Name="WelcomeIcon" MaxWidth="94" MaxHeight="94" Stretch="Uniform" RenderOptions.BitmapScalingMode="HighQuality"
+           Visibility="{Binding Visibility,ElementName=Examples}"/>
     <StackPanel Grid.Row="1" Orientation="Horizontal" HorizontalAlignment="Center" Margin="0,8,0,0" Visibility="{Binding Visibility,ElementName=Examples}">
      <TextBlock Text="ZZSearch" Foreground="{DynamicResource Ink}" FontSize="{DynamicResource TitleSize}" FontWeight="{DynamicResource HeadingWeight}"/>
     </StackPanel>

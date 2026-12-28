@@ -1373,6 +1373,8 @@ partial class Search {
         // 避免退格、选区替换时同步等待释放，不改变输入法和辅助功能。
         Thread.CurrentThread.DisableComObjectEagerCleanup();
         win=Service.LoadWindow("Search.xaml");
+        // 首页用同一图标的最大尺寸帧，避免在高 DPI 屏幕上放大标题栏的小图。
+        Get<Image>("WelcomeIcon").Source=((BitmapFrame)win.Icon).Decoder.Frames.OrderByDescending(frame=>frame.PixelWidth).First();
         input=Get<TextBox>("Query");grid=Get<SearchGrid>("Files");
 #if PORTABLE
         BindConversion();
