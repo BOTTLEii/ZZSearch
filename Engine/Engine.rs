@@ -242,6 +242,10 @@ struct Name(u64);
 impl Name {
     const MAX: usize = 0x7fff;
     const POOL_LIMIT: usize = 1 << 47;
+    fn rebase(&mut self, bytes: usize) {
+        debug_assert!(self.offset() + bytes < Self::POOL_LIMIT);
+        self.0 += (bytes as u64) << 17;
+    }
     fn push(pool: &mut String, value: &str) -> Self {
         assert!(value.len() <= Self::MAX && pool.len() < Self::POOL_LIMIT);
         let non_ascii = !value.is_ascii();
@@ -688,6 +692,34 @@ impl FileRecords {
         }
         self.other.get(&id).copied()
     }
+    fn item(slot: usize, sequence: u16) -> [u16; 3] {
+        debug_assert!(slot < u32::MAX as usize);
+        let value = slot + 1;
+        [value as u16, (value >> 16) as u16, sequence]
+    }
+    // 固定容量表按行装载。相同编号只保留第一个槽位，其他名称交给调用方登记。
+    fn insert_initial(&mut self, id: u64, slot: usize) -> Option<usize> {
+        if let Some(item) = self.dense.get_mut(Self::record(id)) {
+            let sequence = (id >> 48) as u16;
+            match Self::unpack(*item) {
+                Some(first) if item[2] == sequence => return Some(first),
+                None if slot < u32::MAX as usize => {
+                    *item = Self::item(slot, sequence);
+                    self.used += 1;
+                    return None;
+                }
+                _ => {}
+            }
+        }
+        use std::collections::hash_map::Entry;
+        match self.other.entry(id) {
+            Entry::Occupied(item) => Some(*item.get()),
+            Entry::Vacant(item) => {
+                item.insert(slot);
+                None
+            }
+        }
+    }
     fn insert(&mut self, id: u64, slot: usize) {
         // 零值表示空记录，无法无损编码的行号保留在表外。
         if slot >= u32::MAX as usize {
@@ -703,8 +735,7 @@ impl FileRecords {
                     self.other.remove(&id);
                     self.used += 1;
                 }
-                let value = slot + 1;
-                *item = [value as u16, (value >> 16) as u16, sequence];
+                *item = Self::item(slot, sequence);
                 return;
             }
         }
@@ -1412,13 +1443,11 @@ impl Volume {
             if id == 0 {
                 continue;
             }
-            if let Some(other) = first.get(id) {
+            if let Some(other) = first.insert_initial(id, slot) {
                 self.scan_links.join(other as u32, slot as u32);
                 if self.catalog.attrs.get(slot) != self.catalog.attrs.get(other) {
                     conflicts.insert(id);
                 }
-            } else {
-                first.insert(id, slot);
             }
         }
         if conflicts.is_empty() {

@@ -30,6 +30,140 @@ fn serial(letter: char) -> io::Result<u32> {
     }
 }
 
+// 目录和文件均带两个编号和名称长度，带属性的文件还要存储大小和时间。
+fn fixed_bytes(dirs: usize, files: usize, attrs: bool) -> usize {
+    dirs.saturating_mul(20)
+        .saturating_add(files.saturating_mul(if attrs { 36 } else { 20 }))
+}
+
+#[derive(Default)]
+struct FileBlock {
+    files: Volume,
+    ids: Vec<u64>,
+}
+impl FileBlock {
+    fn parse(&mut self, part: &[u8], files: usize) -> io::Result<()> {
+        // 这里只解析 ZZIDX003、ZZIDX004 中纯文件的块，两个版本都含大小和时间。
+        self.files.catalog.complete = true;
+        // 按 36 字节的文件记录头和约 20 字节的名称预留，实际容量随内容增长。
+        let rows = (part.len() / 56).min(files);
+        if self.files.rows.capacity() < rows {
+            self.files.rows.try_reserve(rows).map_err(|_| invalid())?;
+            self.files
+                .catalog
+                .attrs
+                .try_reserve(rows)
+                .map_err(|_| invalid())?;
+            self.ids.try_reserve(rows).map_err(|_| invalid())?;
+            self.files
+                .names
+                .try_reserve(part.len() / 2)
+                .map_err(|_| invalid())?;
+        }
+        self.files.load_records(part, 0, files, &mut self.ids)
+    }
+    fn append(
+        &mut self,
+        v: &mut Volume,
+        ids: &mut Vec<u64>,
+        files: usize,
+        bytes: usize,
+    ) -> io::Result<()> {
+        let block = &mut self.files;
+        if block.rows.len() > files - v.rows.len() || block.names.len() > bytes - v.names.len() {
+            return Err(invalid());
+        }
+        // 按原块顺序合并，保留名称的长度与大小写标志、硬链接主路径和待更新顺序。
+        let base = v.names.len();
+        v.names.push_str(&block.names);
+        block.names.clear();
+        v.rows.extend(block.rows.drain(..).map(|mut row| {
+            row.node.name.rebase(base);
+            row
+        }));
+        ids.append(&mut self.ids);
+        v.catalog.dirty.append(&mut block.catalog.dirty);
+        v.catalog.attrs.append_loaded(&mut block.catalog.attrs);
+        Ok(())
+    }
+}
+
+// 已恢复的行大多有序。少量倒序项单独排序，达到上限则交给通用排序。
+fn order_keys<T: Ord + Copy>(keys: &mut [T]) {
+    let n = keys.len();
+    if n < 4096 {
+        keys.sort_unstable();
+        return;
+    }
+    let Some(first) = keys.windows(2).position(|pair| pair[0] > pair[1]) else {
+        return;
+    };
+    let mut extra = Vec::new();
+    let prefix = first + 1;
+    let mut live = prefix;
+    for i in prefix..n {
+        let key = keys[i];
+        if key >= keys[live - 1] {
+            keys[live] = key;
+            live += 1;
+            continue;
+        }
+        // 连续几条刚挪到前面的记录可能偏大。只回看末尾的一小段，限制单次工作量。
+        const BACK: usize = 4;
+        if live > BACK && key < keys[live - BACK - 1] {
+            extra.push(key);
+        } else {
+            let mut at = live - 1;
+            while at > 0 && key < keys[at - 1] {
+                at -= 1;
+            }
+            extra.extend_from_slice(&keys[at..live]);
+            keys[at] = key;
+            live = at + 1;
+        }
+        if extra.len() >= n / 16 {
+            keys[live..=i].copy_from_slice(&extra);
+            keys.sort_unstable();
+            return;
+        }
+    }
+    // 前缀仍有序。从尾部合并，不覆盖还未消费的键。
+    extra.sort_unstable();
+    for (j, key) in extra.into_iter().enumerate().rev() {
+        while live > 0 && keys[live - 1] > key {
+            keys[live + j] = keys[live - 1];
+            live -= 1;
+        }
+        keys[live + j] = key;
+    }
+}
+
+// 先按槽位收集可保留已有顺序。空槽和硬链接占多数时按文件号收集，限制临时空间。
+fn snapshot_order(
+    order: &mut Vec<(u64, u64, usize)>,
+    rows: &[Row],
+    count: usize,
+    ids: impl Iterator<Item = (u64, usize)>,
+) {
+    debug_assert!(order.is_empty());
+    if rows.len() <= count.saturating_mul(2) {
+        order.reserve_exact(rows.len());
+        order.resize(rows.len(), (0, 0, usize::MAX));
+        for (id, slot) in ids {
+            order[slot] = (0, id, slot);
+        }
+        order.retain(|row| row.2 != usize::MAX);
+        for (parent, _, slot) in &mut *order {
+            *parent = rows[*slot].node.parent;
+        }
+        order_keys(order);
+    } else {
+        order.reserve_exact(count);
+        order.extend(ids.map(|(id, slot)| (rows[slot].node.parent, id, slot)));
+        order.sort_unstable();
+    }
+}
+
 impl Volume {
     pub(super) fn save(&self, path: &Path, serial: u32) -> io::Result<()> {
         // 多个独立窗口可以同时建库。独占创建临时文件，避免跟随已有链接或截断另一进程的写入。
@@ -56,8 +190,9 @@ impl Volume {
             .cursor
             .or_else(|| scan.then_some((0, 0)))
             .ok_or_else(invalid)?;
-        let mut encoder = snapshot::Encoder::new()?;
-        let mut data = Vec::with_capacity(snapshot::MAX);
+        let files = self.rows.len() - self.free.len();
+        let mut encoder = snapshot::Encoder::default();
+        let mut data = Vec::with_capacity(52);
         data.extend_from_slice(snapshot::MAGIC);
         data.extend_from_slice(&serial.to_le_bytes());
         for n in [
@@ -65,36 +200,59 @@ impl Volume {
             pos,
             self.skipped as u64,
             self.dirs.len() as u64,
-            (self.rows.len() - self.free.len()) as u64,
+            files as u64,
         ] {
             data.extend_from_slice(&n.to_le_bytes())
         }
         encoder.write(&mut file, &data)?;
+        // 名称池可能保留旧名称，估值只用于控制压缩线程数。块长度和校验均以实际内容为准。
+        let bytes = fixed_bytes(self.dirs.len(), files, true).saturating_add(self.names.len());
+        encoder.records(&mut file, bytes, |send| self.snapshot_records(scan, send))?;
         data.clear();
+        for (&id, &(code, link)) in &self.catalog.missed {
+            data.extend(id.to_le_bytes());
+            data.extend(code.to_le_bytes());
+            data.push(u8::from(link));
+        }
+        data.extend((self.catalog.missed.len() as u64).to_le_bytes());
+        encoder.write(&mut file, &data)?;
+        encoder.finish(&mut file)
+    }
+    fn snapshot_records(
+        &self,
+        scan: bool,
+        mut send: impl FnMut(&mut Vec<u8>) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let mut data = Vec::with_capacity(snapshot::MAX);
         let mut write_node = |id: u64, node: &Entry, attrs: Option<(i64, u64)>| -> io::Result<()> {
-            data.extend_from_slice(&id.to_le_bytes());
-            data.extend_from_slice(&node.parent.to_le_bytes());
-            data.extend_from_slice(&(node.name.len() as u32).to_le_bytes());
+            let mut header = [0; 20];
+            header[..8].copy_from_slice(&id.to_le_bytes());
+            header[8..16].copy_from_slice(&node.parent.to_le_bytes());
+            header[16..].copy_from_slice(&(node.name.len() as u32).to_le_bytes());
+            data.extend_from_slice(&header);
             data.extend_from_slice(node.name.get(&self.names).as_bytes());
             if let Some((size, time)) = attrs {
-                data.extend_from_slice(&size.to_le_bytes());
-                data.extend_from_slice(&time.to_le_bytes());
+                let mut attrs = [0; 16];
+                attrs[..8].copy_from_slice(&size.to_le_bytes());
+                attrs[8..].copy_from_slice(&time.to_le_bytes());
+                data.extend_from_slice(&attrs);
             }
             if data.len() >= snapshot::BLOCK {
-                encoder.block(&mut file, &data)?;
+                send(&mut data)?;
                 data.clear();
             }
             Ok(())
         };
-        // 同目录的名称及时间往往相近。只排序编号，同一文件的所有硬链接仍连续写出。
-        let mut order = self
-            .dirs
-            .iter()
-            .map(|(&id, &slot)| (self.folders[slot].node.parent, id))
-            .collect::<Vec<_>>();
-        order.sort_unstable();
-        for (_, id) in order.drain(..) {
-            write_node(id, &self.folders[self.dirs[&id]].node, None)?;
+        // 同目录的名称及时间往往相近。按父目录和编号排序，同一文件的所有硬链接连续写出。
+        let mut order = Vec::new();
+        snapshot_order(
+            &mut order,
+            &self.folders,
+            self.dirs.len(),
+            self.dirs.iter().map(|(&id, &slot)| (id, slot)),
+        );
+        for (_, id, slot) in order.drain(..) {
+            write_node(id, &self.folders[slot].node, None)?;
         }
         // 普通目录没有 NTFS 编号。独立的 .scan 快照只在当前用户下复用，打开后仍后台核查全卷。
         if scan {
@@ -108,28 +266,36 @@ impl Volume {
                     Some(self.catalog.attrs.get(slot)),
                 )?;
             }
+            return send(&mut data);
         }
-        order.extend(
-            self.slots
-                .iter()
-                .map(|(id, i)| (self.rows[i].node.parent, id)),
-        );
-        order.sort_unstable();
-        for (_, id) in order {
-            for i in self.paths(id) {
-                write_node(id, &self.rows[i].node, Some(self.catalog.attrs.get(i)))?;
+        snapshot_order(&mut order, &self.rows, self.slots.len(), self.slots.iter());
+        // 位图只标记有别名的主槽，避免为每个文件都查询一次硬链接表。
+        let mut linked = vec![
+            0u64;
+            if self.catalog.links.is_empty() {
+                0
+            } else {
+                self.rows.len().div_ceil(64)
+            }
+        ];
+        for &id in self.catalog.links.keys() {
+            if let Some(slot) = self.slots.get(id) {
+                linked[slot / 64] |= 1u64 << (slot % 64);
             }
         }
-        encoder.block(&mut file, &data)?;
-        data.clear();
-        for (&id, &(code, link)) in &self.catalog.missed {
-            data.extend(id.to_le_bytes());
-            data.extend(code.to_le_bytes());
-            data.push(u8::from(link));
+        for (_, id, slot) in order {
+            write_node(
+                id,
+                &self.rows[slot].node,
+                Some(self.catalog.attrs.get(slot)),
+            )?;
+            if !linked.is_empty() && linked[slot / 64] & (1u64 << (slot % 64)) != 0 {
+                for &i in &self.catalog.links[&id] {
+                    write_node(id, &self.rows[i].node, Some(self.catalog.attrs.get(i)))?;
+                }
+            }
         }
-        data.extend((self.catalog.missed.len() as u64).to_le_bytes());
-        encoder.write(&mut file, &data)?;
-        encoder.finish(&mut file)
+        send(&mut data)
     }
     fn header(serial: u32, data: &[u8]) -> io::Result<(u64, u64)> {
         if data.len() < 52
@@ -144,6 +310,9 @@ impl Volume {
         Ok((u64at(data, 12)?, u64at(data, 20)?))
     }
     pub(super) fn decode(letter: char, serial: u32, data: &[u8]) -> io::Result<Self> {
+        Self::decode_rows(letter, serial, data, false)
+    }
+    fn decode_rows(letter: char, serial: u32, data: &[u8], scan: bool) -> io::Result<Self> {
         let cursor = Self::header(serial, data)?;
         if data.len() < 56 {
             return Err(invalid());
@@ -182,9 +351,9 @@ impl Volume {
             ..Default::default()
         };
         v.catalog.complete = &data[..8] != b"ZZIDX001";
-        let overhead = 20 * (dirs + files) + if v.catalog.complete { 16 * files } else { 0 };
+        let overhead = fixed_bytes(dirs, files, v.catalog.complete);
         let bytes = raw.checked_sub(overhead).ok_or_else(invalid)?;
-        if bytes < dirs + files {
+        if bytes < dirs + files || bytes > Name::POOL_LIMIT {
             return Err(invalid());
         }
         // 给日志回放留出增长空间，避免少量新文件导致数组容量翻倍。
@@ -201,30 +370,50 @@ impl Volume {
         v.names
             .try_reserve(bytes + bytes / 64)
             .map_err(|_| invalid())?;
-        // 用实际文件号分布选择映射方式。按出现顺序保留主路径和后续硬链接。
-        let ids = if let Some(blocks) = blocks {
-            let mut ids = Vec::new();
-            ids.try_reserve_exact(files).map_err(|_| invalid())?;
-            blocks.visit(|part| {
-                ids.extend(v.load_records(part, dirs, files)?);
-                Ok(())
-            })?;
-            ids
+        // 编号和文件行同步写入。合并时按快照顺序保留主路径和后续硬链接。
+        let mut ids = Vec::new();
+        ids.try_reserve_exact(files).map_err(|_| invalid())?;
+        if let Some(blocks) = blocks {
+            let parallel = blocks.parallel();
+            // 只有目录已全部读完，才给回收的缓冲区附加文件解析任务。
+            blocks.visit(
+                |part, batch: &mut Option<Box<FileBlock>>| {
+                    if let Some(batch) = batch {
+                        batch.parse(part, files)?;
+                    }
+                    Ok(())
+                },
+                |part, batch| {
+                    if let Some(batch) = batch {
+                        batch.append(&mut v, &mut ids, files, bytes)
+                    } else {
+                        v.load_records(part, dirs, files, &mut ids)?;
+                        if v.names.len() > bytes {
+                            return Err(invalid());
+                        }
+                        if parallel && v.dirs.len() == dirs {
+                            *batch = Some(Box::default());
+                        }
+                        Ok(())
+                    }
+                },
+            )?;
         } else {
-            v.load_records(records, dirs, files)?
-        };
-        v.slots = FileRecords::new(ids.iter().copied())?;
-        if v.slots.dense.is_empty() {
-            v.slots
-                .other
-                .try_reserve(ids.len())
-                .map_err(|_| invalid())?;
+            v.load_records(records, dirs, files, &mut ids)?;
         }
-        for (slot, id) in ids.into_iter().enumerate() {
-            if v.slots.get(id).is_none() {
-                v.slots.insert(id, slot);
-            } else {
-                v.catalog.links.entry(id).or_default().push(slot);
+        // 普通扫描写入递增行号，恢复时不用建立编号表。旧快照非递增时仍要检查重复编号。
+        if !scan || !ids.windows(2).all(|pair| pair[0] < pair[1]) {
+            v.slots = FileRecords::new(ids.iter().copied())?;
+            if v.slots.dense.is_empty() {
+                v.slots
+                    .other
+                    .try_reserve(ids.len())
+                    .map_err(|_| invalid())?;
+            }
+            for (slot, id) in ids.into_iter().enumerate() {
+                if v.slots.insert_initial(id, slot).is_some() {
+                    v.catalog.links.entry(id).or_default().push(slot);
+                }
             }
         }
         // 同一编号可以有多个别名，但不允许重复的父目录与名称。
@@ -276,7 +465,13 @@ impl Volume {
         let mut metadata = std::collections::HashSet::new();
         let mut state = vec![0u8; self.folders.len()];
         let mut chain = Vec::new();
-        for &start in self.dirs.values() {
+        // 解码时目录槽位连续。同一父编号已通过完整父链校验时直接标记后续兄弟目录。
+        let mut previous = 5;
+        for (start, row) in self.folders.iter().enumerate() {
+            if row.node.parent == previous {
+                state[start] = 2;
+                continue;
+            }
             let mut at = start;
             while state[at] != 2 {
                 if state[at] == 1 {
@@ -305,6 +500,7 @@ impl Volume {
             for i in chain.drain(..) {
                 state[i] = 2;
             }
+            previous = row.node.parent;
         }
         if self.cursor == Some((0, 0)) {
             self.check_file_parents(None)?;
@@ -358,8 +554,13 @@ impl Volume {
         }
         Ok(())
     }
-    fn load_records(&mut self, b: &[u8], dirs: usize, files: usize) -> io::Result<Vec<u64>> {
-        let mut ids = Vec::with_capacity((b.len() / 40).min(files));
+    fn load_records(
+        &mut self,
+        b: &[u8],
+        dirs: usize,
+        files: usize,
+        ids: &mut Vec<u64>,
+    ) -> io::Result<()> {
         let mut p = 0;
         while p < b.len() {
             let id = u64at(b, p)?;
@@ -411,7 +612,7 @@ impl Volume {
                 self.catalog.attrs.push(attrs);
             }
         }
-        Ok(ids)
+        Ok(())
     }
     fn read_snapshot(
         mut file: impl Read,
@@ -467,7 +668,8 @@ impl Volume {
         Ok((v, saved))
     }
     fn restore_scan(letter: char, serial: u32, path: &Path) -> io::Result<Self> {
-        let mut v = Self::decode_snapshot(letter, serial, &fs::read(path)?)?;
+        let mut v = Self::decode_rows(letter, serial, &fs::read(path)?, true)?;
+        v.validate_tree()?;
         if v.cursor != Some((0, 0)) || !v.catalog.links.is_empty() {
             return Err(invalid());
         }
@@ -1501,6 +1703,47 @@ fn missing_root_snapshot() -> io::Result<()> {
 }
 
 #[test]
+fn scan_cache_checks_ids_before_discarding_them() -> io::Result<()> {
+    let path = std::env::temp_dir().join(format!("ZZScanIds-{}.scan", std::process::id()));
+    assert!(!path.try_exists()?);
+    let mut v = Volume {
+        letter: 'D',
+        cursor: Some((0, 0)),
+        ..Default::default()
+    };
+    v.catalog.complete = true;
+    v.put_dir_name(9, 5, "资料");
+    // 旧记录按父目录排列，非递增的行号也可以合法且唯一。
+    v.put_name(Some(70), 5, "a.txt");
+    v.put_name(Some(13), 9, "b.txt");
+    v.save(&path, 14)?;
+    let result = Volume::restore_scan('D', 14, &path);
+    fs::remove_file(&path)?;
+    let loaded = result?;
+    assert!(loaded.slots.is_empty() && loaded.catalog.links.is_empty());
+    assert_eq!(loaded.rows.len(), 2);
+    assert_eq!(
+        loaded.path(&loaded.rows[1].node),
+        Some(PathBuf::from(r"D:\资料\b.txt"))
+    );
+
+    // 重复编号在普通扫描中非法，即便两条路径名称不同、校验码也正确。
+    v.remember(
+        70,
+        Node {
+            parent: 9,
+            name: "a2.txt".into(),
+        },
+        (8, 12),
+    );
+    v.save(&path, 14)?;
+    let result = Volume::restore_scan('D', 14, &path);
+    fs::remove_file(&path)?;
+    assert!(result.is_err());
+    Ok(())
+}
+
+#[test]
 fn scan_cache_roundtrip() -> io::Result<()> {
     let path = std::env::temp_dir().join(format!("ZZScanCheck-{}.scan", std::process::id()));
     let mut v = Volume {
@@ -1538,6 +1781,113 @@ fn scan_cache_roundtrip() -> io::Result<()> {
     );
     loaded.schedule_catalog();
     assert!(loaded.catalog.pending.is_empty());
+    Ok(())
+}
+
+#[test]
+fn multi_block_snapshot_preserves_offsets_and_write_errors() -> io::Result<()> {
+    let mut v = Volume {
+        letter: 'D',
+        ..Default::default()
+    };
+    v.catalog.complete = true;
+    v.put_dir_name(6, 5, "目录");
+    // 用普通扫描的行号顺序跨过多个压缩块，检查合并后的名称偏移和大文件属性。
+    let label = "普通检索".repeat(19);
+    let mut dirty = Vec::new();
+    for i in 0..65_536 {
+        v.put_name(None, 6, &format!("{label}-{i:05}-Å"));
+        let size = match i % 101 {
+            0 => 1i64 << 40,
+            1 => -1,
+            _ => i as i64,
+        };
+        let modified = if i % 521 == 0 {
+            dirty.push(i as u64 + 1);
+            0
+        } else {
+            i as u64 + 1
+        };
+        v.catalog.attrs.set(i, (size, modified));
+    }
+    let mut data = Vec::new();
+    v.encode(&mut data, 72)?;
+    let copy = Volume::decode_snapshot('D', 72, &data)?;
+    assert_eq!(copy.rows.len(), v.rows.len());
+    assert!(copy.names == v.names);
+    assert!(copy
+        .rows
+        .iter()
+        .zip(&v.rows)
+        .all(|(a, b)| a.node.parent == b.node.parent && a.node.name.0 == b.node.name.0));
+    assert!(copy.catalog.attrs == v.catalog.attrs);
+    assert_eq!(copy.catalog.dirty, dirty);
+
+    // 写入失败时终止未完成的块，保留输出端的错误和已经写出的前缀。
+    let mut partial = vec![0u8; data.len() / 3];
+    let err = v
+        .encode(io::Cursor::new(partial.as_mut_slice()), 72)
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::WriteZero);
+    assert!(partial == data[..partial.len()]);
+    Ok(())
+}
+
+#[test]
+fn snapshot_order_ignores_free_slots_and_keeps_aliases() -> io::Result<()> {
+    // 同一父目录保留相同的文件号和别名顺序，只改变行的排列和空槽数量。
+    fn saved(order: &[u64], holes: bool) -> io::Result<Vec<u8>> {
+        let mut v = Volume {
+            letter: 'D',
+            cursor: Some((0, 0)),
+            ..Default::default()
+        };
+        v.catalog.complete = true;
+        v.put_dir_name(6, 5, "目录");
+        for &i in order {
+            let id = 10_000 + if i == 8191 { 1 << 48 } else { i };
+            v.put_name(Some(id), 6, &format!("文件-{i}"));
+            if i % 127 == 0 {
+                v.remember(
+                    id,
+                    Node {
+                        parent: 5,
+                        name: format!("别名-{i}").into(),
+                    },
+                    (1 << 35, 23),
+                );
+            }
+        }
+        if holes {
+            for id in 100_000..110_000 {
+                v.put_name(Some(id), 5, &format!("删除-{id}"));
+            }
+            for id in 100_000..110_000 {
+                v.unlink(id, v.slots.get(id).unwrap());
+            }
+        }
+        let mut data = Vec::new();
+        v.encode(&mut data, 37)?;
+        Ok(data)
+    }
+    let mut order: Vec<_> = (0..8192).collect();
+    let canonical = saved(&order, false)?;
+    let v = Volume::decode_snapshot('D', 37, &canonical)?;
+    assert_eq!(v.slots.len(), order.len());
+    assert_eq!(v.slots.get(10_000), Some(0));
+    assert_eq!(v.slots.get((1 << 48) + 10_000), Some(v.rows.len() - 1));
+    assert_eq!(v.catalog.links[&10_000], [1]);
+    assert_eq!(v.catalog.attrs.get(1), (1 << 35, 23));
+    order.swap(0, 8191);
+    order.swap(1, 7);
+    order.swap(5000, 5001);
+    for i in 0..4 {
+        order.swap(900 + i, 7000 + i);
+    }
+    assert!(saved(&order, false)? == canonical);
+    order.reverse();
+    assert!(saved(&order, false)? == canonical);
+    assert!(saved(&order, true)? == canonical);
     Ok(())
 }
 

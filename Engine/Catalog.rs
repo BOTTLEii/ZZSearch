@@ -34,14 +34,14 @@ impl Attributes {
         };
         (size, u64::from_le_bytes(time))
     }
-    pub fn set(&mut self, slot: usize, (size, time): (i64, u64)) {
+    #[inline]
+    fn pack(&mut self, slot: usize, (size, time): (i64, u64)) -> (u32, [u8; 8]) {
         let small = u32::try_from(size).unwrap_or(u32::MAX);
         if small == u32::MAX && size != -1 {
             self.large.insert(slot, size);
-        } else if self.rows[slot].0 == u32::MAX {
+        } else if self.rows.get(slot).is_some_and(|row| row.0 == u32::MAX) {
             self.large.remove(&slot);
         }
-        self.rows[slot] = (small, time.to_le_bytes());
         if let Some(parts) = self.segments.get_mut() {
             let i = slot / query::LOCATION_SEGMENT;
             if parts.len() <= i {
@@ -49,11 +49,26 @@ impl Attributes {
             }
             parts[i] += 1;
         }
+        (small, time.to_le_bytes())
+    }
+    pub fn set(&mut self, slot: usize, attrs: (i64, u64)) {
+        self.rows[slot] = self.pack(slot, attrs);
+    }
+    // 只用于加载期间。查询分段尚未建立，大文件表中的槽号随整块行一起移动。
+    pub(super) fn append_loaded(&mut self, other: &mut Self) {
+        debug_assert!(self.segments.get().is_none() && other.segments.get().is_none());
+        let base = self.rows.len();
+        self.rows.append(&mut other.rows);
+        self.large.extend(
+            other
+                .large
+                .drain()
+                .map(|(slot, value)| (base + slot, value)),
+        );
     }
     pub fn push(&mut self, attrs: (i64, u64)) {
-        let slot = self.rows.len();
-        append_record(&mut self.rows, (0, [0; 8]));
-        self.set(slot, attrs);
+        let item = self.pack(self.rows.len(), attrs);
+        append_record(&mut self.rows, item);
     }
 }
 #[cfg(test)]

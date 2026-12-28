@@ -1752,6 +1752,14 @@ fn file_records_preserve_full_ids_and_reused_slots() -> io::Result<()> {
     let next = (2u64 << 48) | 25;
     let mut expected = std::collections::HashMap::new();
     assert_eq!(table.dense.len(), 6000);
+    // 初建时只登记首条路径。同一记录号下的不同序列和表外编号分别保留。
+    for (id, first) in [(old, 0), (next, 65535), (u64::MAX, 65536)] {
+        assert_eq!(table.insert_initial(id, first), None);
+        assert_eq!(table.insert_initial(id, first + 1), Some(first));
+        assert_eq!(table.get(id), Some(first));
+        expected.insert(id, first);
+    }
+    assert_eq!(table.len(), expected.len());
     for (id, slot) in [
         (old, 0),
         (next, 65535),
@@ -1779,8 +1787,10 @@ fn file_records_preserve_full_ids_and_reused_slots() -> io::Result<()> {
         assert_eq!(table.remove(id), Some(i));
     }
     assert!(table.is_empty());
-    let sparse = FileRecords::new((0..6000).map(|i| u64::MAX - i as u64))?;
+    let mut sparse = FileRecords::new((0..6000).map(|i| u64::MAX - i as u64))?;
     assert!(sparse.dense.is_empty());
+    assert_eq!(sparse.insert_initial(u64::MAX, 0), None);
+    assert_eq!(sparse.insert_initial(u64::MAX, 1), Some(0));
     Ok(())
 }
 
