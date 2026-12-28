@@ -481,7 +481,7 @@
    <Button Name="Options" DockPanel.Dock="Right" Margin="8,2,0,2" ToolTip="深色模式、搜索偏好、索引状态与内存驻留"><StackPanel Orientation="Horizontal"><TextBlock Style="{StaticResource Glyph}" Text="&#xE713;"/><TextBlock Text="选项"/></StackPanel></Button>
    <Button Name="Saved" DockPanel.Dock="Right" Margin="8,2,0,2" ToolTip="Ctrl+D 收藏或取消，Alt+↑/↓ 浏览历史"><StackPanel Orientation="Horizontal"><TextBlock Style="{StaticResource Glyph}" Text="&#xE734;"/><TextBlock Text="收藏与历史"/></StackPanel></Button>
    <Button Name="Space" DockPanel.Dock="Right" Margin="8,2,0,2" ToolTip="按当前搜索条件分析磁盘空间"><StackPanel Orientation="Horizontal"><TextBlock Style="{StaticResource Glyph}" Text="&#xE7B8;"/><TextBlock Text="空间分析"/></StackPanel></Button>
-   <Button Name="ConvertFiles" DockPanel.Dock="Right" Visibility="Collapsed" Margin="8,2,0,2" ToolTip="文件转换，可直接拖入文件"><StackPanel Orientation="Horizontal"><TextBlock Style="{StaticResource Glyph}" Text="&#xE8AB;"/><TextBlock Text="转换"/></StackPanel></Button>
+   <Button Name="ConvertFiles" DockPanel.Dock="Right" Visibility="Collapsed" Margin="8,2,0,2" ToolTip="打开转换面板并添加选中的文件，也可直接拖入文件"><StackPanel Orientation="Horizontal"><TextBlock Style="{StaticResource Glyph}" Text="&#xE8AB;"/><TextBlock Text="转换"/></StackPanel></Button>
    <Button Name="Refresh" DockPanel.Dock="Right" Margin="4,2,0,2" ToolTip="刷新索引和当前结果 (F5)"><StackPanel Orientation="Horizontal"><TextBlock Style="{StaticResource Glyph}" Text="&#xE72C;"/><TextBlock Text="刷新"/></StackPanel></Button>
    <Button Name="Theme" DockPanel.Dock="Right" Margin="4,2,0,2" Width="34"
            ToolTip="{DynamicResource ThemeAction}" AutomationProperties.Name="{DynamicResource ThemeAction}">

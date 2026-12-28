@@ -79,16 +79,18 @@ partial class Search {
             // 搜索窗口还会追加空间分析等命令，按入口名称核对实际点击的菜单项。
             var menu=grid.ContextMenu.Items.OfType<MenuItem>()
                 .Single(item=>item.Header is TextBlock && ((TextBlock)item.Header).Text=="转换格式…");
-            Func<Task> choose=async delegate{
-                menu.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+            var toolbar=Get<Button>("ConvertFiles");
+            Func<bool,Task> choose=async fromToolbar=>{
+                if(fromToolbar)toolbar.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                else menu.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
                 for(int i=0;copying && i<500;i++)await Task.Delay(10);
                 RequireConversion(!copying && converter!=null,Get<TextBlock>("Selected").Text);
             };
-            await choose();
+            await choose(true);
             var panel=converter;
             RequireConversion(panel.Files.Count==1 && panel.Files[0].Source==Current.Full,"单选");
             grid.SelectedItems.Add(rows[4]);grid.SelectedItems.Add(rows[67]);
-            await choose();
+            await choose(false);
             RequireConversion(panel.Files.Count==3,"跨视口多选或去重");
             SelectEveryRow(true);
             ConvertSelection();
@@ -96,7 +98,7 @@ partial class Search {
             for(int i=0;copying && i<500;i++)await Task.Delay(10);
             RequireConversion(!copying && panel.Files.Count==3,"未取消过期选择");
             SelectEveryRow(true);
-            await choose();
+            await choose(false);
             RequireConversion(panel.Files.Count==70 && sources.All(path=>panel.Files.Any(x=>x.Source==path)),"全选");
             log.WriteLine("conversion_selection=single,multi,stale,70");
             var root=(FrameworkElement)panel.Window.Content;
@@ -207,7 +209,7 @@ partial class Search {
             }
             RequireConversion(csvReady(),"搜索 CSV，结果数 "+grid.Items.Count+"，选区 "+SelectionCount+
                 "，就绪 "+(Current!=null && Current.Ready)+"，监听 "+watch+"，正在加载 "+loading);
-            await choose();
+            await choose(false);
             panel=converter;
             var format=panel.Get<ComboBox>("Format");
             RequireConversion(format.Items.Contains("JSON") && !format.Items.Contains("MP3"),"数据格式筛选");
@@ -310,6 +312,34 @@ partial class Search {
             panel.Add(new[]{sources[0],Path.Combine(folder,"文档.docx")});
             RequireConversion(format.Items.Contains("PDF") && !format.Items.Contains("WEBP"),"图片与文档共有目标");
             log.WriteLine("conversion_common=audio,video,image,docx:ok");
+
+            panel.Window.Close();
+            grid.UnselectAll();
+            await choose(true);
+            RequireConversion(converter.Files.Count==0,"未选中文件时应打开空面板");
+            converter.Window.Close();
+            string mixed="mixed"+key;
+            string txt=Path.Combine(folder,mixed+".txt"),jpg=Path.Combine(folder,mixed+".jpg");
+            File.WriteAllText(txt,"测试文档");
+            using(var bitmap=new Bitmap(120,80))bitmap.Save(jpg,ImageFormat.Jpeg);
+            input.Text="ext:txt;jpg "+mixed;
+            await typed;
+            for(int i=0;i<150 && grid.Items.Count!=2;i++){
+                await Task.Delay(100);layout();await CheckChanges();layout();
+            }
+            RequireConversion(grid.Items.Count==2,"未找到混选样本");
+            grid.SelectedIndex=0;
+            grid.SelectedItems.Add(rows[1]);
+            await choose(true);
+            panel=converter;
+            format=panel.Get<ComboBox>("Format");
+            RequireConversion(panel.Files.Count==2 && panel.Files.Any(x=>x.Source==txt) && panel.Files.Any(x=>x.Source==jpg) &&
+                panel.Files.All(x=>x.Output==null) && format.Items.Count==1 && (string)format.SelectedItem=="PDF","工具栏混选 TXT 和 JPG");
+            await panel.Run();
+            checkWorker();
+            RequireConversion(panel.Files.All(x=>x.Output!=null && x.Output.EndsWith(".pdf") && File.Exists(x.Output)) &&
+                panel.Files[0].Output!=panel.Files[1].Output,"混选文件应分别输出 PDF");
+            log.WriteLine("conversion_toolbar=empty,single,txt+jpg:2pdf");
         }finally{
             if(converter!=null)converter.Window.Close();
             Directory.Delete(folder,true);

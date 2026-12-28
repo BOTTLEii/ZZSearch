@@ -24,7 +24,11 @@ partial class Search {
     void BindConversion(){
         var button=Get<Button>("ConvertFiles");
         button.Visibility=Visibility.Visible;
-        button.Click+=delegate{OpenConversion(null);};
+        button.Click+=delegate{
+            // 没有选区或暂时不能读取选区时，仍可打开面板手动添加文件。
+            if(SelectionCount==0 || copying || sorting || (converter!=null && converter.Running))OpenConversion(null);
+            else ConvertSelection();
+        };
         grid.ContextMenu.Items.Add(Entry("转换格式…",ConvertSelection,icon:"\uE8AB"));
         ConvertPanel.AcceptDrops(win,OpenConversion);
         win.Closing+=(s,e)=>{
@@ -244,6 +248,7 @@ sealed class ConvertPanel {
         else if(filee && sources.Any(s=>new[]{"DOC","PPT","ODP"}.Contains(s)))note+="旧版文档需为 Filee 另配 LibreOffice。";
         else if(target=="XLSX" && sources.Contains("PDF"))note+="按文字层坐标推断行列，请核对错列。扫描件不做 OCR。";
         else if(target=="PPTX" && sources.Contains("PDF"))note+="每页作为一张图片幻灯片，文字不可编辑。";
+        else if(target=="PDF" && backends.Contains("DOCUMENT") && backends.Contains("PDF"))note+="文档和图片将分别生成 PDF 文件。";
         else if(target=="PDF" && backends.Contains("SHEET"))note+="按缓存值排版，每张表独立生成 PDF，宽表按 8 列分页。";
         else if(target=="MERGE")note+="按列表顺序合并两份或更多 PDF，不保留表单、批注和目录。";
         else if(target=="EXTRACT")note+="按页码提取为 PDF，支持 1,3-5。表单、批注和目录不保留。";
