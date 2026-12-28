@@ -141,6 +141,19 @@ static partial class Service {
     }
 }
 
+// 鼠标点回同一个控件时焦点没有转移，WPF 会保留上一次键盘导航的提示框。
+public sealed class KeyboardFocusBorder : Border {
+    public KeyboardFocusBorder(){
+        Loaded+=delegate{InputManager.Current.PreProcessInput+=OnInput;};
+        Unloaded+=delegate{InputManager.Current.PreProcessInput-=OnInput;};
+    }
+    void OnInput(object sender,PreProcessInputEventArgs e){
+        if(e.StagingItem.Input.RoutedEvent!=Mouse.PreviewMouseDownEvent)return;
+        Visibility=Visibility.Hidden;
+        InputManager.Current.PreProcessInput-=OnInput;
+    }
+}
+
 // 列表长度变化会清空 WPF 自带的滚动回收队列。仅在刷新期间接收已经解绑的行。
 public sealed class SearchGrid : DataGrid {
     protected override void OnDpiChanged(DpiScale oldDpi,DpiScale newDpi){
