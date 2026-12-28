@@ -41,6 +41,40 @@ partial class Search {
         png.Frames.Add(BitmapFrame.Create(shot));
         using(var output=File.Create(name+".png"))png.Save(output);
     }
+    // 同一行跨屏后，在相同的列宽下首帧应当与重排后的结果一致。
+    void CheckFirstPageDpi(FrameworkElement root,Action<int,int> layout,Action<bool,string> check){
+        var dpi=VisualTreeHelper.GetDpi(root);
+        var previous=grid.Tag;
+        var rounding=root.UseLayoutRounding;
+        try{
+            root.UseLayoutRounding=true;
+            grid.Tag="first";
+            layout(1064,610);
+            var row=(DataGridRow)grid.ItemContainerGenerator.ContainerFromIndex(0);
+            var line=(Border)row.Template.FindName("Line",row);
+            foreach(double scale in new[]{1.25,1.5,2,2.5,3,1}){
+                VisualTreeHelper.SetRootDpi(root,new DpiScale(scale,scale));
+                layout(1064,610);
+                Func<byte[]> render=delegate{
+                    var image=new RenderTargetBitmap((int)Math.Ceiling(line.ActualWidth*scale),
+                        (int)Math.Ceiling(line.ActualHeight*scale),scale*96,scale*96,PixelFormats.Pbgra32);
+                    image.Render(line);
+                    byte[] pixels=new byte[image.PixelWidth*image.PixelHeight*4];
+                    image.CopyPixels(pixels,image.PixelWidth*4,0);
+                    return pixels;
+                };
+                var first=render();
+                layout(955,610);
+                layout(1064,610);
+                check(row.Template.FindName("Line",row)==line && first.SequenceEqual(render()),"first_page_dpi_"+(int)(scale*100));
+            }
+        }finally{
+            grid.Tag=previous;
+            root.UseLayoutRounding=rounding;
+            VisualTreeHelper.SetRootDpi(root,dpi);
+            layout(1064,610);
+        }
+    }
     void CheckMenus(Action<bool,string> check){
         // 直接布局弹出层，不显示托盘图标，也不执行文件或更新命令。
         Action<ContextMenu,string> layout=(menu,name)=>{
@@ -238,6 +272,7 @@ partial class Search {
         data[1].Load(file,16,0);
         data[2].Load(folder,0,0,true);
         grid.ItemsSource=data;
+        CheckFirstPageDpi(root,layout,check);
         Func<Task> settle=async delegate{
             for(int i=0;i<250 && previewRequest!=null;i++)await Task.Delay(20);
             if(previewRequest!=null)throw new TimeoutException("等待预览超时");
@@ -256,6 +291,12 @@ partial class Search {
             using(var output=File.Create(path))encoder.Save(output);
             var result=(await read(path)).Picture;
             check(result!=null && result.IsFrozen && result.PixelWidth==1280 && result.PixelHeight==720,ext);
+            // 原文件被独占打开时，窗口线程仍能从独立位图读出中心的金色区域。
+            var centerPixel=new byte[4];
+            using(File.Open(path,FileMode.Open,FileAccess.ReadWrite,FileShare.None))
+                result.CopyPixels(new Int32Rect(640,360,1,1),centerPixel,4,0);
+            check(result.Format==PixelFormats.Pbgra32 && result.DpiX==96 && result.DpiY==96 &&
+                centerPixel[3]==255 && centerPixel[2]>centerPixel[0],ext+"_detached");
         }
         var rgba=new byte[]{255,16,128,0,0,128,0,128,255,127,0,255};
         var transparent=BitmapSource.Create(3,1,144,144,PixelFormats.Bgra32,null,rgba,12);

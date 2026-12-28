@@ -407,15 +407,19 @@
   <Style x:Key="Cell" TargetType="TextBlock"><Setter Property="FontFamily" Value="Segoe UI, Microsoft YaHei UI"/><Setter Property="FontSize" Value="13"/><Setter Property="Foreground" Value="{DynamicResource Muted}"/><Setter Property="VerticalAlignment" Value="Center"/><Setter Property="Margin" Value="12,0"/><Setter Property="TextTrimming" Value="CharacterEllipsis"/></Style>
   <Style x:Key="PathText" TargetType="TextBlock" BasedOn="{StaticResource Cell}"><Setter Property="FontFamily" Value="{DynamicResource PathFont}"/></Style>
   <Style x:Key="Size" TargetType="TextBlock" BasedOn="{StaticResource Cell}"><Setter Property="TextAlignment" Value="Right"/></Style>
+  <Style x:Key="FirstCell" TargetType="local:ResultValue">
+   <Setter Property="Focusable" Value="False"/><Setter Property="FontFamily" Value="Segoe UI, Microsoft YaHei UI"/>
+   <Setter Property="FontSize" Value="13"/><Setter Property="Foreground" Value="{DynamicResource Muted}"/><Setter Property="Margin" Value="12,0"/>
+  </Style>
   <ControlTemplate x:Key="FirstPageRow" TargetType="DataGridRow">
    <Border x:Name="Line" Background="{TemplateBinding Background}" BorderThickness="0,0,0,1" BorderBrush="{DynamicResource Hairline}"
            Height="{Binding Tag.RowHeight,RelativeSource={RelativeSource TemplatedParent}}">
     <StackPanel Orientation="Horizontal">
      <ContentPresenter Width="{Binding Tag.Columns[0].ActualWidth,RelativeSource={RelativeSource TemplatedParent}}" Content="{Binding}" ContentTemplate="{StaticResource ResultName}"/>
-     <Border Width="{Binding Tag.Columns[1].ActualWidth,RelativeSource={RelativeSource TemplatedParent}}"><TextBlock Style="{StaticResource PathText}" Text="{Binding Folder}"/></Border>
-     <Border Width="{Binding Tag.Columns[2].ActualWidth,RelativeSource={RelativeSource TemplatedParent}}"><TextBlock Style="{StaticResource Cell}" Text="{Binding Kind}"/></Border>
-     <Border Width="{Binding Tag.Columns[3].ActualWidth,RelativeSource={RelativeSource TemplatedParent}}"><TextBlock Style="{StaticResource Size}" Text="{Binding Size}"/></Border>
-     <Border Width="{Binding Tag.Columns[4].ActualWidth,RelativeSource={RelativeSource TemplatedParent}}"><TextBlock Style="{StaticResource Cell}" Text="{Binding Modified}"/></Border>
+     <Border Width="{Binding Tag.Columns[1].ActualWidth,RelativeSource={RelativeSource TemplatedParent}}"><local:ResultValue Style="{StaticResource FirstCell}" Text="{Binding Folder}" FontFamily="{DynamicResource PathFont}"/></Border>
+     <Border Width="{Binding Tag.Columns[2].ActualWidth,RelativeSource={RelativeSource TemplatedParent}}"><local:ResultValue Style="{StaticResource FirstCell}" Text="{Binding Kind}"/></Border>
+     <Border Width="{Binding Tag.Columns[3].ActualWidth,RelativeSource={RelativeSource TemplatedParent}}"><local:ResultValue Style="{StaticResource FirstCell}" Text="{Binding Size}" HorizontalContentAlignment="Right"/></Border>
+     <Border Width="{Binding Tag.Columns[4].ActualWidth,RelativeSource={RelativeSource TemplatedParent}}"><local:ResultValue Style="{StaticResource FirstCell}" Text="{Binding Modified}"/></Border>
     </StackPanel>
    </Border>
    <ControlTemplate.Triggers>

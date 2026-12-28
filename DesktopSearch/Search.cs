@@ -14,6 +14,7 @@ using System.Threading.Tasks;
 using System.Runtime.Serialization.Json;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Automation.Peers;
 using PlacementMode=System.Windows.Controls.Primitives.PlacementMode;
 using ScrollBar=System.Windows.Controls.Primitives.ScrollBar;
 using System.Windows.Input;
@@ -142,6 +143,25 @@ static partial class Service {
 
 // 列表长度变化会清空 WPF 自带的滚动回收队列。仅在刷新期间接收已经解绑的行。
 public sealed class SearchGrid : DataGrid {
+    protected override void OnDpiChanged(DpiScale oldDpi,DpiScale newDpi){
+        base.OnDpiChanged(oldDpi,newDpi);
+        // 跨屏时首屏的列宽即使没变，也要按新的像素密度重新取整和绘制。
+        if(Tag as string=="first")Remeasure(this);
+    }
+    static void Remeasure(UIElement element){
+        element.InvalidateMeasure();
+        element.InvalidateVisual();
+        for(int i=0;i<VisualTreeHelper.GetChildrenCount(element);i++){
+            var child=VisualTreeHelper.GetChild(element,i) as UIElement;
+            if(child!=null)Remeasure(child);
+        }
+    }
+    internal readonly ResultValue.Cache drawings=new ResultValue.Cache();
+    protected override void OnPropertyChanged(DependencyPropertyChangedEventArgs e){
+        base.OnPropertyChanged(e);
+        if((e.Property==TagProperty && e.OldValue as string=="first") ||
+            (e.Property==ItemsSourceProperty && e.NewValue==null))drawings.Clear();
+    }
     readonly Stack<DataGridRow> pool=new Stack<DataGridRow>();
     bool refreshing;
     // 快速输入期间首屏直接按列宽排版，仍使用真实行、完整数据源和原选区。
@@ -277,6 +297,58 @@ public sealed class ResultLabel : TextBlock {
         }
     }
 }
+
+// 快速输入时只在首屏复用重复的文本绘制。列宽仍由原来的单元格边框决定。
+public sealed class ResultValue : Control {
+    public static readonly DependencyProperty TextProperty=DependencyProperty.Register(
+        "Text",typeof(string),typeof(ResultValue),new FrameworkPropertyMetadata("",FrameworkPropertyMetadataOptions.AffectsRender));
+    public string Text {get{return (string)GetValue(TextProperty);}set{SetValue(TextProperty,value);}}
+    internal sealed class Cache : Dictionary<Tuple<string,Size,double,Typeface,double,Brush,
+        Tuple<bool,FlowDirection,XmlLanguage,TextFormattingMode>>,DrawingGroup> {}
+    protected override void OnRender(DrawingContext dc){
+        string value=Text;
+        if(RenderSize.Width<=0 || RenderSize.Height<=0 || Foreground==null || String.IsNullOrEmpty(value))return;
+        var row=TemplatedParent as DataGridRow;
+        var grid=row==null?null:row.Tag as SearchGrid;
+        var dpi=VisualTreeHelper.GetDpi(this);
+        var face=new Typeface(FontFamily,FontStyle,FontWeight,FontStretch);
+        var mode=TextOptions.GetTextFormattingMode(this);
+        bool right=HorizontalContentAlignment==HorizontalAlignment.Right;
+        var key=Tuple.Create(value,RenderSize,dpi.PixelsPerDip,face,FontSize,Foreground,
+            Tuple.Create(right,FlowDirection,Language,mode));
+        // 不冻结可变的主题画刷，也不让超长路径长期留在缓存中。
+        var cache=grid!=null && value.Length<=512 && Foreground.IsFrozen?grid.drawings:null;
+        DrawingGroup cached;
+        if(cache!=null && cache.TryGetValue(key,out cached)){
+            dc.DrawDrawing(cached);
+            return;
+        }
+        var text=new FormattedText(value,Language.GetSpecificCulture(),FlowDirection,
+            face,FontSize,Foreground,null,mode,dpi.PixelsPerDip);
+        text.MaxLineCount=1;
+        text.MaxTextWidth=RenderSize.Width;
+        text.Trimming=TextTrimming.CharacterEllipsis;
+        if(right)text.TextAlignment=TextAlignment.Right;
+        double top=Math.Round((RenderSize.Height-text.Height)*dpi.DpiScaleY/2)/dpi.DpiScaleY;
+        var at=new Point(0,top);
+        if(cache==null){dc.DrawText(text,at);return;}
+        cached=new DrawingGroup();
+        using(var pen=cached.Open())pen.DrawText(text,at);
+        if(cached.CanFreeze){
+            cached.Freeze();
+            if(cache.Count>=96)cache.Clear();
+            cache.Add(key,cached);
+        }
+        dc.DrawDrawing(cached);
+    }
+    protected override AutomationPeer OnCreateAutomationPeer(){return new ValuePeer(this);}
+    sealed class ValuePeer : FrameworkElementAutomationPeer {
+        public ValuePeer(ResultValue owner):base(owner){}
+        protected override AutomationControlType GetAutomationControlTypeCore(){return AutomationControlType.Text;}
+        protected override string GetNameCore(){return ((ResultValue)Owner).Text??"";}
+    }
+}
+
 
 class Hit : INotifyPropertyChanged {
     public event PropertyChangedEventHandler PropertyChanged;
@@ -2097,11 +2169,12 @@ partial class Search {
                             var expected=new[]{selected.Folder,selected.Kind,selected.Size,selected.Modified};
                             if(cells.Length!=columns.Count || cells.Where((c,i)=>Math.Abs(c.ActualWidth-columns[i].ActualWidth)>1).Any() ||
                                 ((ContentPresenter)cells[0]).Content!=selected ||
-                                !cells.Skip(1).Select(c=>((TextBlock)((Border)c).Child).Text).SequenceEqual(expected) ||
+                                !cells.Skip(1).Select(c=>((ResultValue)((Border)c).Child).Text).SequenceEqual(expected) ||
+                                !cells.Skip(1).Select(c=>UIElementAutomationPeer.CreatePeerForElement(((Border)c).Child).GetName()).SequenceEqual(expected) ||
                                 System.Windows.Automation.AutomationProperties.GetName(firstRow)!=selected.RowDescription)
                                 throw new Exception("快速显示时列宽、可访问名称或数据不一致");
                             ui.grid.RestoreCells();layout();
-                            if(ui.Current!=selected || ui.SelectionCount!=1 || ui.Viewer.ViewportHeight!=pageHeight ||
+                            if(ui.grid.drawings.Count!=0 || ui.Current!=selected || ui.SelectionCount!=1 || ui.Viewer.ViewportHeight!=pageHeight ||
                                 columns.Any(c=>c.GetCellContent(firstRow)==null))throw new Exception("未能恢复标准表格交互");
                             log.WriteLine("first_page=columns,description,selection,restore:ok");
                         }

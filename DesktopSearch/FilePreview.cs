@@ -216,8 +216,9 @@ sealed class FilePreview {
         const BitmapCacheOption cache=BitmapCacheOption.OnDemand;
         BitmapDecoder decoder;
         switch(ext){
-            case "bmp":decoder=new BmpBitmapDecoder(stream,options,cache);break;
-            case "gif":decoder=new GifBitmapDecoder(stream,options,cache);break;
+            // 只读取首帧一次，避免缓存整张原图。JPEG 和高位深 PNG 改用此模式会改变缩放后的像素。
+            case "bmp":decoder=new BmpBitmapDecoder(stream,options,BitmapCacheOption.None);break;
+            case "gif":decoder=new GifBitmapDecoder(stream,options,BitmapCacheOption.None);break;
             case "png":decoder=new PngBitmapDecoder(stream,options,cache);break;
             default:decoder=new JpegBitmapDecoder(stream,options,cache);break;
         }
@@ -243,6 +244,7 @@ sealed class FilePreview {
         int stride=source.PixelWidth*4;
         var pixels=new byte[stride*source.PixelHeight];
         source.CopyPixels(pixels,stride,0);
+        token.ThrowIfCancellationRequested();
         var bitmap=BitmapSource.Create(source.PixelWidth,source.PixelHeight,96,96,PixelFormats.Pbgra32,null,pixels,stride);
         bitmap.Freeze();
         return new FilePreview{Picture=bitmap};
