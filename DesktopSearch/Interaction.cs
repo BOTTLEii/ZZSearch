@@ -162,22 +162,33 @@ static partial class Service {
 partial class Search {
     bool exiting,inTray;
     Size lastNormalSize;
+    static void ReadWindowSize(Microsoft.Win32.RegistryKey key,Window window,string prefix){
+        int width=key.GetValue(prefix+"Width") as int? ?? 0;
+        int height=key.GetValue(prefix+"Height") as int? ?? 0;
+        if(width>=window.MinWidth && height>=window.MinHeight && width<=32768 && height<=32768){
+            window.Width=width;
+            window.Height=height;
+        }
+    }
     void FitWindow(Size available){
         win.Width=Math.Max(win.MinWidth,Math.Min(win.Width,Math.Floor(available.Width)));
         win.Height=Math.Max(win.MinHeight,Math.Min(win.Height,Math.Floor(available.Height)));
         lastNormalSize=new Size(win.Width,win.Height);
     }
     void RememberWindowSize(Size normal){
+        RememberWindowSize(win,"Window",normal,ref lastNormalSize);
+    }
+    void RememberWindowSize(Window window,string prefix,Size normal,ref Size previous){
         // 只保存用户调整后的普通尺寸，避免临时接入小屏幕时覆盖原有偏好。
-        if(settingsKey==null || normal.IsEmpty || normal.Width<win.MinWidth || normal.Height<win.MinHeight ||
-            (Math.Abs(normal.Width-lastNormalSize.Width)<1 && Math.Abs(normal.Height-lastNormalSize.Height)<1))return;
+        if(settingsKey==null || normal.IsEmpty || normal.Width<window.MinWidth || normal.Height<window.MinHeight ||
+            (Math.Abs(normal.Width-previous.Width)<1 && Math.Abs(normal.Height-previous.Height)<1))return;
         try{
             using(var key=Microsoft.Win32.Registry.CurrentUser.CreateSubKey(settingsKey)){
-                key.SetValue("WindowWidth",(int)Math.Round(normal.Width));
-                key.SetValue("WindowHeight",(int)Math.Round(normal.Height));
+                key.SetValue(prefix+"Width",(int)Math.Round(normal.Width));
+                key.SetValue(prefix+"Height",(int)Math.Round(normal.Height));
             }
-            lastNormalSize=normal;
-        }catch(Exception e){System.Diagnostics.Trace.TraceWarning("无法保存搜索窗口尺寸："+e.Message);}
+            previous=normal;
+        }catch(Exception e){System.Diagnostics.Trace.TraceWarning("无法保存窗口尺寸："+e.Message);}
     }
     [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr hwnd);
     ContextMenu TrayMenu(Forms.NotifyIcon tray){

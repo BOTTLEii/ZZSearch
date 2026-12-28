@@ -20,6 +20,7 @@ partial class Search {
                         log.AutoFlush=true;
                         // 模拟首次打开时，容量查询先在后台格式化大小，随后界面线程绑定色块。
                         await Task.Run(()=>SpaceItem.Format(1024));
+                        CheckWindowSize(log);
                         CheckLayout(log);
                         bool stress=Environment.GetCommandLineArgs().Contains("--space-stress");
                         if(stress)StressLayout(log);
@@ -333,6 +334,33 @@ partial class Search {
                 SetBusy(false);
             }
         }
+        void CheckWindowSize(TextWriter log){
+            if(Window.Width!=1980 || Window.Height!=1080)throw new Exception("空间分析默认尺寸错误");
+            FitWindow(new Size(2560,1400));
+            if(Window.Width!=1980 || Window.Height!=1080)throw new Exception("大屏不应放大窗口");
+            FitWindow(new Size(1540,1000));
+            if(Math.Abs(Window.Width-1540)>.01 || Math.Abs(Window.Height-840)>.01)
+                throw new Exception("宽度不足时未等比缩小");
+            string sandbox=@"Software\ZZSearch\SpaceTest-"+Guid.NewGuid().ToString("N");
+            owner.settingsKey=sandbox;
+            try{
+                owner.RememberWindowSize(Window,"SpaceWindow",new Size(1500,800),ref initialSize);
+                using(var key=Microsoft.Win32.Registry.CurrentUser.OpenSubKey(sandbox)){
+                    ReadWindowSize(key,Window,"SpaceWindow");
+                    if(Window.Width!=1500 || Window.Height!=800 || key.GetValue("WindowWidth")!=null)
+                        throw new Exception("空间分析未独立保存尺寸");
+                    FitWindow(new Size(1400,640));
+                    if(Window.Width!=1200 || Window.Height!=640)throw new Exception("工作区高度不足时未等比缩小");
+                    owner.RememberWindowSize(Window,"SpaceWindow",new Size(1200,640),ref initialSize);
+                    ReadWindowSize(key,Window,"SpaceWindow");
+                    if(Window.Width!=1500 || Window.Height!=800)throw new Exception("小屏覆盖了原有尺寸");
+                }
+            }finally{
+                owner.settingsKey=null;
+                Microsoft.Win32.Registry.CurrentUser.DeleteSubKeyTree(sandbox,false);
+            }
+            log.WriteLine("window_size=ok");
+        }
         void CheckLayout(TextWriter log){
             path=@"D:\资料";
             address.Text=path;drives.Items.Add("D:");updating=true;drives.SelectedIndex=0;updating=false;
@@ -375,6 +403,73 @@ partial class Search {
             if(list.SelectedItem!=selected)throw new Exception("图表选择未联动");
         }
 #if ISOLATED_TEST
+        async Task CheckExpansion(string folder,string child,TextWriter log){
+            string admin=Path.Combine(child,"Administrator");
+            string photos=Path.Combine(admin,"照片");
+            string file=Path.Combine(photos,"原图.txt"),other=Path.Combine(photos,"跳过.jpg");
+            string sibling=Path.Combine(folder,"同级文件.txt");
+            var panel=(FrameworkElement)Window.Content;
+            var size=new Size(1500,800);
+            Action layout=delegate{panel.Measure(size);panel.Arrange(new Rect(size));panel.UpdateLayout();};
+            Func<Task> settle=async delegate{
+                for(int i=0;i<500 && loading;i++)await Task.Delay(20);
+                if(loading || root==null)throw new Exception("未取得目录结果 "+Find<TextBlock>("Status").Text);
+                timer.Stop();layout();
+            };
+            Directory.CreateDirectory(photos);
+            try{
+                File.WriteAllBytes(file,new byte[131072]);
+                File.WriteAllBytes(other,new byte[262144]);
+                File.WriteAllBytes(sibling,new byte[65536]);
+                await Task.Delay(500);
+                filter.Text="ext:txt";Go(folder,true);await settle();
+                var original=root;
+                var first=map.At(new Point(15,10));
+                var second=map.At(new Point(20,50));
+                var right=new Point(map.ActualWidth-15,30);
+                var peer=map.At(right);
+                if(first==null || first.Full!=child || second==null || second.Full!=admin || peer==null || peer.Full!=sibling)
+                    throw new Exception("未找到测试子目录");
+                int before=version,where=position;
+                filter.Text="ext:jpg";
+                await ClickTile(second,1);layout();
+                var third=map.At(new Point(25,80));
+                if(third==null || third.Full!=photos || third.Bytes!=131072 || map.At(new Point(15,10))!=first ||
+                    map.At(new Point(20,50))!=second || map.At(right)!=peer || root!=original || list.ItemsSource!=root.Children ||
+                    position!=where || version!=before || address.Text!=folder || selected!=second)
+                    throw new Exception("未保留原分析范围或未按已应用条件展开 "+Find<TextBlock>("Status").Text);
+                await ClickTile(third,2);
+                if(selected!=second || version!=before)throw new Exception("双击误入刚展开的项目");
+                await ClickTile(third,1);layout();
+                var point=new Point(30,110);
+                var fourth=map.At(point);
+                if(fourth==null || fourth.Full!=file || map.At(point,true)!=third ||
+                    !fourth.Detail.Contains(((double)fourth.Bytes/root.Bytes).ToString("P1")))
+                    throw new Exception("多层展开后的文件、占比或滚轮目标错误");
+                await Request<bool>(11,Args(version,""));
+                filter.Text=applied;layout();
+                var image=new RenderTargetBitmap(1500,800,96,96,PixelFormats.Pbgra32);
+                image.Render(panel);
+                var png=new PngBitmapEncoder();
+                png.Frames.Add(BitmapFrame.Create(image));
+                using(var output=File.Create("target/Space-expanded.png"))png.Save(output);
+                File.AppendAllText(file,"abc");
+                await Task.Delay(500);
+                Go(folder,false,true);await settle();
+                if(map.At(point)==null || map.At(point).Full!=file || map.At(point).Bytes!=131075 ||
+                    selected==null || selected.Full!=photos)throw new Exception("自动更新丢失已展开的分支或选区");
+                Go(folder,true);await settle();
+                var pending=ClickTile(map.At(new Point(20,50)),1);
+                Go(child,false);
+                await pending;await settle();
+                if(path!=child || root.Full!=child || map.ExpandedPaths.Any())
+                    throw new Exception("切换目录后仍接收旧的展开结果");
+                log.WriteLine("inline_expand=ok levels=4 refresh=ok navigation=ok");
+            }finally{
+                filter.Clear();
+                File.Delete(file);File.Delete(other);File.Delete(sibling);Directory.Delete(photos);Directory.Delete(admin);
+            }
+        }
         async Task<SpaceItem> ReadSpace(string folder,string query,bool allocated,TextWriter log,bool refresh=false,Func<Task> afterBatch=null){
             string arg=Payload(folder,query,new string[0],allocated,refresh);
             int id=++version;
@@ -521,6 +616,7 @@ partial class Search {
                 if((await ReadSpace(folder,"ext:jpg",false,log)).Files!=0)throw new Exception("删除后仍有结果");
                 if(Environment.GetCommandLineArgs().Contains("--space-matrix"))await CheckActiveFolder(folder,child,log);
                 await CheckBatches(folder,a,log);
+                await CheckExpansion(folder,child,log);
             }finally{
                 File.Delete(a);File.Delete(b);Directory.Delete(child);Directory.Delete(folder);
             }

@@ -64,6 +64,7 @@ static partial class Service {
         using(var stream=typeof(Service).Assembly.GetManifestResourceStream(name))
             window=(Window)XamlReader.Load(stream,context);
         window.Icon=appIcon.Value;
+        KeyboardFocusBorder.Track(window);
         window.SourceInitialized+=delegate{SetTaskbarGroup(window);};
         return window;
     }
@@ -141,13 +142,25 @@ static partial class Service {
     }
 }
 
-// 鼠标点回同一个控件时焦点没有转移，WPF 会保留上一次键盘导航的提示框。
 public sealed class KeyboardFocusBorder : Border {
+    // 子窗口按 Esc 关闭后，WPF 会把还原焦点也当成键盘导航，重新创建提示框。
+    // 等本窗口收到新的按键再允许显示，保留原控件的键盘焦点和 Tab 顺序。
+    static readonly DependencyProperty Restoring=DependencyProperty.RegisterAttached(
+        "Restoring",typeof(bool),typeof(KeyboardFocusBorder),new PropertyMetadata(false));
+    internal static void Track(Window window){
+        window.Deactivated+=delegate{window.SetValue(Restoring,true);};
+        window.PreviewKeyDown+=delegate{window.ClearValue(Restoring);};
+    }
     public KeyboardFocusBorder(){
-        Loaded+=delegate{InputManager.Current.PreProcessInput+=OnInput;};
+        Loaded+=delegate{
+            var window=Window.GetWindow(this);
+            if(window!=null && (bool)window.GetValue(Restoring)){Visibility=Visibility.Hidden;return;}
+            InputManager.Current.PreProcessInput+=OnInput;
+        };
         Unloaded+=delegate{InputManager.Current.PreProcessInput-=OnInput;};
     }
     void OnInput(object sender,PreProcessInputEventArgs e){
+        // 点回同一个控件时焦点没有转移，仍需隐藏已有的提示框。
         if(e.StagingItem.Input.RoutedEvent!=Mouse.PreviewMouseDownEvent)return;
         Visibility=Visibility.Hidden;
         InputManager.Current.PreProcessInput-=OnInput;
@@ -547,12 +560,7 @@ partial class Search {
         try{
             using(var key=Microsoft.Win32.Registry.CurrentUser.OpenSubKey(settingsKey)){
                 if(key==null)return;
-                int width=key.GetValue("WindowWidth") as int? ?? 0;
-                int height=key.GetValue("WindowHeight") as int? ?? 0;
-                if(width>=win.MinWidth && height>=win.MinHeight && width<=32768 && height<=32768){
-                    win.Width=width;
-                    win.Height=height;
-                }
+                ReadWindowSize(key,win,"Window");
                 Get<CheckBox>("PreviewEnabled").IsChecked=!Equals(key.GetValue("FilePreview"),0);
                 ReadPlaces(key);
                 remember=Equals(key.GetValue("HistoryEnabled"),1);

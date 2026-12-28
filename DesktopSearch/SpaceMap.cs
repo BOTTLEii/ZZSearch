@@ -44,7 +44,7 @@ sealed class SpaceItem {
         }).ToArray();
     // 将白色覆盖层预混到调色板中，避免每个矩形单独建立透明层。
     static readonly Brush[] fills=colors.Select(c=>Lighten(c,.3)).ToArray();
-    static readonly Brush folderFill=Lighten(colors[0],.58);
+    internal static readonly Brush LightFolderFill=Lighten(colors[0],.58);
     static int ColorIndex(string name,bool folder){
         if(folder)return 0;
         if(name.Length==0)return 7;
@@ -67,23 +67,27 @@ sealed class SpaceItem {
             if(!Children[i].SameTree(other.Children[i]))return false;
         return true;
     }
-    public static SpaceItem Read(string path,IList data){
+    public static SpaceItem Read(string path,IList data,ulong? scopeBytes=null){
         var root=new SpaceItem{Full=path,Name=path,Folder=true};
         var nodes=new List<SpaceItem>{root};
         foreach(IList row in data){
-            var parent=nodes[Convert.ToInt32(row[0])];
+            int index=Convert.ToInt32(row[0]);
+            // 局部展开只接入直接子项，百分比仍相对地址栏中的整个分析范围。
+            if(scopeBytes.HasValue && index!=0)continue;
+            var parent=nodes[index];
             var item=new SpaceItem{Name=(string)row[1],Folder=(bool)row[2],Bytes=Convert.ToUInt64(row[3]),Files=Convert.ToInt32(row[4])};
             int color=ColorIndex(item.Name,item.Folder);
             item.Swatch=colors[color];
-            item.Fill=item.Folder && parent==root?folderFill:fills[color];
+            item.Fill=fills[color];
             if(item.Name.Length!=0)item.Full=parent.Full.TrimEnd('\\')+"\\"+item.Name;
             parent.Children.Add(item);
             if(parent==root){root.Bytes+=item.Bytes;root.Files+=item.Files;}
             nodes.Add(item);
         }
+        ulong total=scopeBytes??root.Bytes;
         foreach(var item in nodes){
             item.Children.Sort((a,b)=>b.Bytes!=a.Bytes?b.Bytes.CompareTo(a.Bytes):String.CompareOrdinal(a.Name,b.Name));
-            item.share=root.Bytes==0?0:(double)item.Bytes/root.Bytes;
+            item.share=total==0?0:(double)item.Bytes/total;
         }
         return root;
     }
@@ -92,6 +96,8 @@ sealed class SpaceItem {
 // 一张图只有一个 WPF 绘制元素，命中测试逆序查找，让内层文件优先响应。
 sealed class SpaceMap : FrameworkElement {
     SpaceItem root,selected,hovered;
+    // 单独保留展开层，避免把局部查询写回两层快照，干扰自动更新时的比较。
+    readonly Dictionary<string,SpaceItem> expanded=new Dictionary<string,SpaceItem>();
     // 鼠标经过、切换选择只改覆盖层，保留底图和文字的绘制指令。
     readonly DrawingVisual outline=new DrawingVisual();
     public SpaceMap(){AddVisualChild(outline);}
@@ -101,7 +107,37 @@ sealed class SpaceMap : FrameworkElement {
         return outline;
     }
     readonly List<KeyValuePair<Rect,SpaceItem>> boxes=new List<KeyValuePair<Rect,SpaceItem>>();
-    public void Show(SpaceItem value){root=value;selected=hovered=null;boxes.Clear();labels.Clear();InvalidateVisual();}
+    public void Show(SpaceItem value,List<SpaceItem> details=null){
+        root=value;selected=hovered=null;
+        expanded.Clear();boxes.Clear();labels.Clear();
+        if(details!=null)foreach(var detail in details)expanded.Add(detail.Full,detail);
+        InvalidateVisual();
+    }
+    public bool SameDetails(List<SpaceItem> details){
+        if(details==null)return expanded.Count==0;
+        if(details.Count!=expanded.Count)return false;
+        foreach(var item in details){
+            SpaceItem previous;
+            if(!expanded.TryGetValue(item.Full,out previous) || !previous.SameTree(item))return false;
+        }
+        return true;
+    }
+    public IEnumerable<string> ExpandedPaths {get{return expanded.Keys.OrderBy(x=>x.Length);}}
+    public static SpaceItem Find(SpaceItem root,IEnumerable<SpaceItem> details,string path){
+        if(root==null || path==null)return null;
+        return root.Children.Concat(root.Children.SelectMany(x=>x.Children))
+            .Concat(details.SelectMany(x=>x.Children)).FirstOrDefault(x=>x.Full==path);
+    }
+    public SpaceItem Find(string path){return Find(root,expanded.Values,path);}
+    public bool CanExpand(SpaceItem item){
+        return item!=null && item.Folder && item.Full!=null && item.Children.Count==0 && !expanded.ContainsKey(item.Full);
+    }
+    static bool FitsChildren(Rect box){return box.Width>86 && box.Height>78;}
+    public bool HasRoom(SpaceItem item){return boxes.Any(pair=>pair.Value==item && FitsChildren(pair.Key));}
+    public void Expand(SpaceItem detail){
+        expanded.Add(detail.Full,detail);
+        InvalidateVisual();
+    }
     public void Select(SpaceItem value){if(value!=selected){selected=value;Highlight();}}
     public void Hover(SpaceItem value){if(value!=hovered){hovered=value;Highlight();}}
     void Highlight(){
@@ -113,8 +149,9 @@ sealed class SpaceMap : FrameworkElement {
             }
         }
     }
-    public SpaceItem At(Point p){
-        for(int i=boxes.Count-1;i>=0;i--)if(boxes[i].Key.Contains(p))return boxes[i].Value;
+    public SpaceItem At(Point p,bool folderOnly=false){
+        for(int i=boxes.Count-1;i>=0;i--)
+            if((!folderOnly || boxes[i].Value.Folder) && boxes[i].Key.Contains(p))return boxes[i].Value;
         return null;
     }
     // Squarified Treemaps 按短边分条，加入下一项会使最差长宽比变大时结束当前条。
@@ -191,18 +228,22 @@ sealed class SpaceMap : FrameworkElement {
         dc.DrawDrawing(drawing);
         dc.Pop();
     }
-    void Draw(DrawingContext dc,SpaceItem item,Rect r,bool top){
+    void Draw(DrawingContext dc,SpaceItem item,Rect r,int depth){
+        bool top=depth==0;
         double gap=top?2:1;
         if(r.Width<=gap*2 || r.Height<=gap*2)return;
         r.Inflate(-gap,-gap);
         boxes.Add(new KeyValuePair<Rect,SpaceItem>(r,item));
         double radius=top?8:4;
-        dc.DrawRoundedRectangle(item.Fill,null,r,radius,radius);
+        // 相邻目录交替使用两种底色，连续展开时仍能看清每层的标题和边界。
+        var fill=item.Folder && depth%2==0?SpaceItem.LightFolderFill:item.Fill;
+        dc.DrawRoundedRectangle(fill,null,r,radius,radius);
         if(r.Width>=56 && r.Height>=24){
-            bool nested=top && item.Children.Count>0 && r.Width>86 && r.Height>78;
-            if(nested){
+            SpaceItem content;
+            if(!item.Folder || item.Full==null || !expanded.TryGetValue(item.Full,out content))content=item;
+            if(content.Children.Count>0 && FitsChildren(r)){
                 Text(dc,item.Label+"   "+item.Size,r,5,13,true);
-                Layout(item,new Rect(r.X+4,r.Y+28,r.Width-8,r.Height-32),(child,box)=>Draw(dc,child,box,false));
+                Layout(content,new Rect(r.X+4,r.Y+28,r.Width-8,r.Height-32),(child,box)=>Draw(dc,child,box,depth+1));
             }else{
                 bool two=r.Height>=48;
                 Text(dc,item.Label,r,two?7:(r.Height-18)/2,top?14:12,item.Folder);
@@ -215,7 +256,7 @@ sealed class SpaceMap : FrameworkElement {
         if(scale!=dpi){dpi=scale;labels.Clear();}
         boxes.Clear();
         dc.DrawRectangle(Brushes.Transparent,null,new Rect(RenderSize));
-        if(root!=null)Layout(root,new Rect(RenderSize),(item,box)=>Draw(dc,item,box,true));
+        if(root!=null)Layout(root,new Rect(RenderSize),(item,box)=>Draw(dc,item,box,0));
         Highlight();
     }
 }

@@ -77,17 +77,20 @@ partial class Search {
     sealed partial class SpaceWindow {
         internal readonly Window Window;
         readonly Search owner;
+        Size initialSize;
         readonly SpaceMap map=new SpaceMap{Focusable=true};
         readonly TextBox address,filter;
         readonly ComboBox drives,mode;
         readonly ListBox list;
         readonly ProgressBar progress;
         readonly string token=Guid.NewGuid().ToString("N");
+        readonly string detailToken=Guid.NewGuid().ToString("N");
         readonly SemaphoreSlim queue=new SemaphoreSlim(1);
         readonly DispatcherTimer timer=new DispatcherTimer{Interval=TimeSpan.FromSeconds(4)};
         int version;
         string path,applied="";
-        bool loading,polling,updating;
+        string[] excluded=new string[0];
+        bool loading,polling,updating,expanding;
         SpaceItem selected,root,described;
         readonly List<string> history=new List<string>();
         int position=-1;
@@ -108,6 +111,7 @@ partial class Search {
             this.owner=owner;
             using(var stream=typeof(Search).Assembly.GetManifestResourceStream("Space.xaml"))
                 Window=(Window)XamlReader.Load(stream);
+            KeyboardFocusBorder.Track(Window);
             Window.Resources.MergedDictionaries.Add(owner.win.Resources);
             Window.Icon=owner.win.Icon;
             address=Find<TextBox>("Address");filter=Find<TextBox>("Filter");
@@ -116,11 +120,20 @@ partial class Search {
             drives=Find<ComboBox>("Drive");mode=Find<ComboBox>("Mode");
             list=Find<ListBox>("Largest");progress=Find<ProgressBar>("Progress");
             Find<Grid>("Canvas").Children.Add(map);
+            if(owner.settingsKey!=null){
+                try{
+                    using(var key=Microsoft.Win32.Registry.CurrentUser.OpenSubKey(owner.settingsKey))
+                        if(key!=null)ReadWindowSize(key,Window,"SpaceWindow");
+                }catch(Exception e){Trace.TraceWarning("无法读取空间分析窗口尺寸："+e.Message);}
+            }
             Window.SourceInitialized+=delegate{
                 var target=Window.Owner??Window;
                 var work=System.Windows.Forms.Screen.FromHandle(new System.Windows.Interop.WindowInteropHelper(target).Handle).WorkingArea;
                 var dpi=System.Windows.Media.VisualTreeHelper.GetDpi(target);
                 FitWindow(new Size(work.Width/dpi.DpiScaleX,work.Height/dpi.DpiScaleY));
+            };
+            Window.Closing+=delegate{
+                if(Window.IsLoaded)owner.RememberWindowSize(Window,"SpaceWindow",Window.RestoreBounds.Size,ref initialSize);
             };
             bool compact=false;
             ((FrameworkElement)Window.Content).SizeChanged+=(s,e)=>{
@@ -158,22 +171,16 @@ partial class Search {
                 Describe(item??selected);
             };
             map.MouseLeave+=delegate{map.Hover(null);Describe(selected);};
-            map.MouseLeftButtonDown+=(s,e)=>{
+            map.MouseLeftButtonDown+=async (s,e)=>{
                 map.Focus();
-                var item=map.At(e.GetPosition(map));
-                Select(item);
-                if(e.ClickCount==2)Open(item);
+                await ClickTile(map.At(e.GetPosition(map)),e.ClickCount);
             };
             map.MouseWheel+=(s,e)=>{
                 e.Handled=true;
                 // 触控板惯性滚动只进入一层，反向操作可立即返回。
                 if(!WheelStep(e.Delta))return;
                 if(e.Delta<0)Up();
-                else if(e.Delta>0){
-                    var item=map.At(e.GetPosition(map));
-                    if(item!=null && !item.Folder && root!=null)item=root.Children.FirstOrDefault(x=>x.Children.Contains(item));
-                    if(item!=null && item.Folder)Open(item);
-                }
+                else if(e.Delta>0)Open(map.At(e.GetPosition(map),true));
             };
             // 列表溢出时固定滚动条宽度，避免每次缩放都先按无滚动条宽度重排所有可见行。
             // 内容重新放得下时交还自动布局，短列表保留完整宽度。
@@ -216,11 +223,13 @@ partial class Search {
             Select(null);
         }
         void FitWindow(Size work){
-            // 工作区不含任务栏。仅收窄初始尺寸，不限制拖到较大显示器后再放大。
-            Window.MinWidth=Math.Min(Window.MinWidth,work.Width);
-            Window.MinHeight=Math.Min(Window.MinHeight,work.Height);
-            Window.Width=Math.Min(Window.Width,work.Width);
-            Window.Height=Math.Min(Window.Height,work.Height);
+            // 工作区已扣除任务栏并换算为逻辑像素，两个方向共用较小的缩放系数。
+            double scale=Math.Min(1,Math.Min(work.Width/Window.Width,work.Height/Window.Height));
+            initialSize=new Size(Window.Width*scale,Window.Height*scale);
+            Window.MinWidth=Math.Min(Window.MinWidth,initialSize.Width);
+            Window.MinHeight=Math.Min(Window.MinHeight,initialSize.Height);
+            Window.Width=initialSize.Width;
+            Window.Height=initialSize.Height;
         }
         SpaceItem Row(MouseEventArgs e){
             var row=ItemsControl.ContainerFromElement(list,e.OriginalSource as DependencyObject) as ListBoxItem;
@@ -235,7 +244,7 @@ partial class Search {
         void Describe(SpaceItem item){
             if(described==item && item!=null)return;
             described=item;
-            Text("Detail",item==null?"双击目录放大，滚轮进入或返回上级，右键查看更多操作":item.Detail);
+            Text("Detail",item==null?"单击目录原地展开，滚轮进入或返回上级，右键查看更多操作":item.Detail);
         }
         void Select(SpaceItem item){
             selected=item;map.Select(item);
@@ -259,6 +268,20 @@ partial class Search {
             path.InputGestureText="Ctrl+Shift+C";
             menu.Items.Add(path);
             menu.IsOpen=true;
+        }
+        async Task ClickTile(SpaceItem item,int clicks){
+            // 首击后图块可能已展开，第二击不能误打开刚出现在鼠标下的文件。
+            if(clicks!=1){
+                if(clicks==2 && item!=null && item==selected && !item.Folder)Open(item);
+                return;
+            }
+            Select(item);
+            if(item==null || !item.Folder || item.Full==null)return;
+            if(!map.HasRoom(item)){
+                Text("Detail","图块太小，可向上滚动滚轮进入目录，或放大窗口后再展开。");
+                return;
+            }
+            if(map.CanExpand(item))await Expand(item.Full,version);
         }
         void Open(SpaceItem item){
             if(item==null || item.Full==null)return;
@@ -301,6 +324,7 @@ partial class Search {
         }
         void StopAnalysis(){
             if(!loading)return;
+            if(expanding){expanding=false;return;}
             version++;timer.Stop();SetBusy(false);
             if(root==null)Text("Info","已停止，按 F5 重新统计");
             Text("Status",root==null?"已停止":"已停止  ·  当前为预览，按 F5 重新统计");
@@ -312,7 +336,7 @@ partial class Search {
         }
         internal async void Start(string folder,string query){
             int id=++version;
-            timer.Stop();
+            timer.Stop();expanding=false;
             SetBusy(false);
             root=null;list.ItemsSource=null;map.Show(null);Select(null);
             filter.Text=query;
@@ -329,12 +353,15 @@ partial class Search {
                 Go(folder??(drive??letters[0])+"\\",false);
             }catch(Exception e){if(id==version)Text("Info",e.Message);}
         }
-        string Args(int id,string value){return token+"\n"+id+"\n"+value;}
+        string Args(int id,string value,string session=null){return (session??token)+"\n"+id+"\n"+value;}
+        async Task ReleaseSession(int id,string session){
+            try{await Request<int[]>(5,Args(id,"page-progress\n",session));}
+            catch(Exception e){Console.Error.WriteLine("释放空间分析会话失败 "+e.Message);}
+        }
         async void Release(){
             int id=version;
             await queue.WaitAsync();
-            try{if(id==version)await Request<int[]>(5,Args(id,"page-progress\n"));}
-            catch(Exception e){Console.Error.WriteLine("释放空间分析会话失败 "+e.Message);}
+            try{if(id==version)await ReleaseSession(id,token);}
             finally{queue.Release();}
         }
         async Task Poll(){
@@ -343,7 +370,7 @@ partial class Search {
             polling=true;
             try{
                 bool changed=await Request<bool>(11,Args(id,""));
-                if(changed && id==version && address.Text==path && filter.Text.Trim()==applied)Go(path,false,true);
+                if(changed && !loading && id==version && address.Text==path && filter.Text.Trim()==applied)Go(path,false,true);
             }catch(Exception e){
                 if(id==version){timer.Stop();Text("Status","自动更新暂停，按 F5 刷新。"+e.Message);}
             }finally{polling=false;}
@@ -389,18 +416,75 @@ partial class Search {
             }
         }
         // 管道仍逐批让出，只有预览、完成和定时进度需要回到界面线程。
-        async Task<object[]> NextBatch(int id,string arg){
+        async Task<object[]> NextBatch(int id,string arg,string session=null){
             var clock=Stopwatch.StartNew();
             while(true){
-                var data=await Request<object[]>(32,Args(id,arg)).ConfigureAwait(false);
+                var data=await Request<object[]>(32,Args(id,arg,session)).ConfigureAwait(false);
                 string phase=(string)data[0];
                 if(Volatile.Read(ref version)!=id || phase=="done" || phase=="index" ||
                    ((IList)data[5]).Count!=0 || clock.ElapsedMilliseconds>=80)return data;
                 arg="";
             }
         }
+        // 子目录复用统计协议，但使用独立会话，保留根目录的轮询、历史和右侧列表。
+        async Task<SpaceItem> ReadDetail(string folder,int id,ulong total,bool automatic){
+            string arg=Payload(folder,applied,excluded,mode.SelectedIndex==1,false);
+            while(id==version && (automatic || expanding)){
+                var data=await NextBatch(id,arg,detailToken);
+                if(id!=version || (!automatic && !expanding))break;
+                arg="";
+                if((string)data[0]=="done")return SpaceItem.Read(folder,(IList)data[5],total);
+                if((string)data[0]=="index")await Task.Delay(75);
+            }
+            return null;
+        }
+        async Task Expand(string folder,int id){
+            await queue.WaitAsync();
+            try{
+                if(id!=version)return;
+                var item=map.Find(folder);
+                if(!map.CanExpand(item))return;
+                string status=Find<TextBlock>("Status").Text;
+                expanding=true;SetBusy(true);progress.IsIndeterminate=true;
+                Text("Status","正在展开 "+folder+"…");
+                try{
+                    var detail=await ReadDetail(folder,id,root.Bytes,false);
+                    if(detail!=null){
+                        if(detail.Bytes==0)status="此目录下没有可显示的匹配项。";
+                        else{
+                            map.Expand(detail);
+                            if(item.Bytes!=detail.Bytes || item.Files!=detail.Files)
+                                status="子项按目录单独统计，硬链接、筛选或文件变动可能造成合计差异。";
+                        }
+                    }
+                }catch(Exception e){status="展开目录失败，"+e.Message;}
+                if(id==version){
+                    Text("Status",expanding?status:"已停止展开");
+                    expanding=false;SetBusy(false);
+                }
+                await ReleaseSession(id,detailToken);
+            }finally{queue.Release();}
+        }
+        // 先按父子顺序核验已展开的目录，整批完成再换图，避免轮询让用户刚展开的分支消失。
+        async Task<List<SpaceItem>> RefreshDetails(SpaceItem result,int id){
+            var details=new List<SpaceItem>();
+            try{
+                foreach(string folder in map.ExpandedPaths){
+                    var item=SpaceMap.Find(result,details,folder);
+                    if(item==null || !item.Folder)continue;
+                    var detail=await ReadDetail(folder,id,result.Bytes,true);
+                    if(id!=version)break;
+                    if(detail.Bytes>0)details.Add(detail);
+                }
+            }catch(Exception e){
+                Trace.TraceWarning("更新展开目录失败："+e.Message);
+            }
+            await ReleaseSession(id,detailToken);
+            return details;
+        }
         async void Load(string location,bool refresh,bool automatic){
             int id=++version;
+            expanding=false;
             SetBusy(true);timer.Stop();
             var clock=Stopwatch.StartNew();
             Find<Button>("Local").Visibility=Visibility.Collapsed;
@@ -410,7 +494,7 @@ partial class Search {
             Find<Button>("Up").IsEnabled=path.Length>3;
             if(!automatic)Text("Capacity","");
             if(drives.SelectedItem!=null)Capacity(id,drives.SelectedItem.ToString());
-            var excluded=owner.excluded.ToArray();
+            excluded=owner.excluded.ToArray();
             bool allocated=mode.SelectedIndex==1;
             var key=Payload(path,applied,excluded,allocated,false);
             snapshots.RemoveAll(x=>x.Age.Elapsed.TotalSeconds>30 || refresh);
@@ -434,8 +518,13 @@ partial class Search {
                     arg="";
                     string phase=(string)data[0];
                     var tiles=(IList)data[5];
-                    if(phase=="done" || (!preview && tiles.Count>0))
-                        Present(SpaceItem.Read(path,tiles),Convert.ToInt32(data[3]),Convert.ToInt32(data[4]));
+                    if(phase=="done" || (!preview && tiles.Count>0)){
+                        var result=SpaceItem.Read(path,tiles);
+                        List<SpaceItem> details=null;
+                        if(automatic && map.ExpandedPaths.Any())details=await RefreshDetails(result,id);
+                        if(id!=version)return;
+                        Present(result,Convert.ToInt32(data[3]),Convert.ToInt32(data[4]),details);
+                    }
                     if(phase=="done"){
                         snapshots.RemoveAll(x=>x.Key==key);
                         snapshots.Add(new Snapshot{Key=key,Tree=root});
@@ -468,12 +557,14 @@ partial class Search {
                 if(id==version)SetBusy(false);
             }
         }
-        void Present(SpaceItem result,int skipped,int duplicates){
+        void Present(SpaceItem result,int skipped,int duplicates,List<SpaceItem> details=null){
             // 轮询确认内容相同时保留列表滚动位置、选择和已排版的图块，仍更新状态。
-            if(root==null || !root.SameTree(result)){
+            bool changed=root==null || !root.SameTree(result);
+            if(changed || !map.SameDetails(details)){
                 string keep=selected==null?null:selected.Full;
-                root=result;map.Show(root);list.ItemsSource=root.Children;
-                Select(keep==null?null:root.Children.Concat(root.Children.SelectMany(x=>x.Children)).FirstOrDefault(x=>x.Full==keep));
+                if(changed){root=result;list.ItemsSource=root.Children;}
+                map.Show(root,details);
+                Select(map.Find(keep));
             }
             Text("Info",root.Files==0?"没有可统计的文件，请检查目录、筛选条件和访问权限。":root.Bytes==0?"匹配文件的统计大小均为零。":"");
             Text("Total",root.Size);Text("Count",root.Files.ToString("N0")+" 个文件");
