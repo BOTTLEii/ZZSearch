@@ -191,7 +191,7 @@ fn page(doc: &Document, id: lopdf::ObjectId) -> Result<Vec<Vec<String>>> {
     Ok(result)
 }
 
-pub fn convert(path: &Path, w: impl Write + Seek) -> Result<()> {
+pub fn convert(path: &Path, w: impl Write + Seek + Send) -> Result<()> {
     if path.metadata()?.len() > 64 * 1024 * 1024 {
         return Err("PDF 超过 64 MiB".into());
     }

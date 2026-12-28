@@ -95,9 +95,57 @@ pub fn write(
     path: &Path,
     mut anim: Animation,
     ext: &str,
-    out: &mut (impl Write + Seek),
+    out: &mut (impl Write + Seek + Send),
 ) -> Result<()> {
     let loops = anim.loops;
+    let count = if ext == "apng" {
+        frame_count(path, anim.remaining)?
+    } else {
+        0
+    };
+    let first = anim.next().ok_or("没有动画帧")??;
+    let size = first.buffer().as_raw().len();
+    let mut frames = std::iter::once(Ok(first)).chain(anim);
+    // 小图不承担线程开销，大图避免额外保留一整帧。无缓冲通道只让解码领先一帧。
+    if count != 1 && (64 * 1024..=8 * 1024 * 1024).contains(&size) {
+        let parallel = std::thread::scope(|scope| {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<std::result::Result<Frame, String>>(0);
+            let sink = &mut *out;
+            let task = std::thread::Builder::new().spawn_scoped(scope, move || {
+                let input = rx.into_iter().map(|f| f.map_err(Into::into));
+                encode(input, loops, count, ext, sink).map_err(|e| e.to_string())
+            });
+            // 创建线程失败时尚未读取队列或写入输出，可直接回到串行路径。
+            let Ok(task) = task else { return None };
+            for frame in &mut frames {
+                let failed = frame.is_err();
+                if tx.send(frame.map_err(|e| e.to_string())).is_err() || failed {
+                    break;
+                }
+            }
+            drop(tx);
+            Some(
+                task.join()
+                    .unwrap_or_else(|_| Err("动画编码线程异常".into())),
+            )
+        });
+        if let Some(result) = parallel {
+            return result.map_err(Into::into);
+        }
+    }
+    encode(frames, loops, count, ext, out)
+}
+
+fn encode(
+    mut anim: impl Iterator<Item = Result<Frame>>,
+    loops: u32,
+    count: u32,
+    ext: &str,
+    out: &mut (impl Write + Seek),
+) -> Result<()> {
+    let first = anim.next().ok_or("没有动画帧")??;
+    let (w, h) = first.buffer().dimensions();
+    let frames = std::iter::once(Ok(first)).chain(anim);
     if ext == "gif" {
         let mut encoder = GifEncoder::new_with_speed(out, 10);
         encoder.set_repeat(if loops == 0 {
@@ -105,24 +153,16 @@ pub fn write(
         } else {
             Repeat::Finite(loops.try_into()?)
         })?;
-        let mut empty = true;
-        for f in anim {
+        for f in frames {
             encoder.encode_frame(f?)?;
-            empty = false
-        }
-        if empty {
-            return Err("没有动画帧".into());
         }
     } else if ext == "apng" {
-        let count = frame_count(path, anim.remaining)?;
-        let first = anim.next().ok_or("没有动画帧")??;
-        let (w, h) = first.buffer().dimensions();
         let mut enc = png::Encoder::new(out, w, h);
         enc.set_color(png::ColorType::Rgba);
         enc.set_animated(count, loops)?;
         enc.validate_sequence(true);
         let mut writer = enc.write_header()?;
-        for frame in std::iter::once(Ok(first)).chain(anim) {
+        for frame in frames {
             let frame = frame?;
             let ms = millis(&frame);
             let scale = if ms <= 65535 {
@@ -139,15 +179,13 @@ pub fn write(
         }
         writer.finish()?;
     } else {
-        let first = anim.next().ok_or("没有动画帧")??;
-        let (w, h) = first.buffer().dimensions();
         out.write_all(b"RIFF\0\0\0\0WEBPVP8X\x0a\0\0\0\x12\0\0\0")?;
         out.write_all(&(w - 1).to_le_bytes()[..3])?;
         out.write_all(&(h - 1).to_le_bytes()[..3])?;
         out.write_all(b"ANIM\x06\0\0\0\0\0\0\0")?;
         out.write_all(&u16::try_from(loops)?.to_le_bytes())?;
         let mut buf = Vec::new();
-        for frame in std::iter::once(Ok(first)).chain(anim) {
+        for frame in frames {
             let frame = frame?;
             let ms = millis(&frame);
             if ms > 0xffffff {
@@ -178,6 +216,36 @@ pub fn write(
         out.write_all(&u32::try_from(end - 8)?.to_le_bytes())?;
         out.seek(SeekFrom::Start(end))?;
     }
+    Ok(())
+}
+
+#[test]
+fn overlapping_frames_keep_order_and_propagate_both_errors() -> Result<()> {
+    use std::io::Cursor;
+    let dir = tempfile::tempdir()?;
+    let input = dir.path().join("frames.gif");
+    let mut gif = GifEncoder::new(std::fs::File::create(&input)?);
+    for i in 1..=4 {
+        let pixels = image::RgbaImage::from_pixel(160, 128, image::Rgba([i, 20, 30, 255]));
+        let delay = image::Delay::from_numer_denom_ms(30 * u32::from(i), 1);
+        gif.encode_frame(Frame::from_parts(pixels, 0, 0, delay))?;
+    }
+    drop(gif);
+    for target in ["gif", "apng", "webp"] {
+        let mut output = Cursor::new(Vec::new());
+        let mut reference = Cursor::new(Vec::new());
+        let source = open(&input)?.unwrap();
+        let loops = source.loops;
+        encode(source, loops, 4, target, &mut reference)?;
+        write(&input, open(&input)?.unwrap(), target, &mut output)?;
+        assert_eq!(reference.into_inner(), output.into_inner());
+    }
+    // 解码器在首帧之后拒绝继续，或编码器写满有限输出时，另一端也必须退出。
+    let mut source = open(&input)?.unwrap();
+    source.remaining = 1;
+    assert!(write(&input, source, "webp", &mut Cursor::new(Vec::new())).is_err());
+    let mut limited = Cursor::new([0u8; 8]);
+    assert!(write(&input, open(&input)?.unwrap(), "webp", &mut limited).is_err());
     Ok(())
 }
 

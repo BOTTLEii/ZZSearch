@@ -1,7 +1,10 @@
 use super::{finish, publish_group, Document, File, Object, Path, Result, Success};
 use crate::Options;
 use lopdf::{ObjectId, Stream};
-use std::{collections::HashSet, io::Write};
+use std::{
+    collections::HashSet,
+    io::{BufWriter, Write},
+};
 
 fn load(path: &Path, buf: &mut Vec<u8>) -> Result<Document> {
     crate::read_limited_into(path, 64, buf)?;
@@ -230,8 +233,30 @@ impl Pages {
         }
         Ok(())
     }
-    fn save(self, writer: &mut impl Write) -> Result<()> {
-        finish(self.out, self.root, self.kids, writer)
+    fn save(mut self, writer: &mut impl Write) -> Result<Document> {
+        let mut writer = BufWriter::with_capacity(64 * 1024, writer);
+        finish(&mut self.out, self.root, self.kids, &mut writer)?;
+        writer.flush()?;
+        Ok(self.out)
+    }
+    fn save_split(mut self, src: &mut Document, writer: &mut impl Write) -> Result<()> {
+        // 只移走流。后续页仍需从原页树读取继承属性和共享资源字典。
+        self.resources(|key| {
+            let obj = src.objects.get(&key)?;
+            if matches!(obj, Object::Stream(_)) {
+                src.objects.remove(&key)
+            } else {
+                Some(obj.clone())
+            }
+        })?;
+        // 把流按原编号放回。即使试压后决定保留原始数据，后续页也无需再次试压。
+        for (key, mut obj) in self.save(writer)?.objects {
+            if let Object::Stream(stream) = &mut obj {
+                stream.allows_compression = false;
+                src.objects.insert(key, obj);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -348,10 +373,8 @@ pub(crate) fn convert(input: &Path, folder: &Path, stem: &str, opt: &Options) ->
                 }
                 let mut pages = Pages::new();
                 pages.add(&doc, id)?;
-                // 拆分时其余页面可能继续使用同一资源。
-                pages.resources(|key| doc.objects.get(&key).cloned())?;
                 let path = stage.path().join(format!("page-{n:05}.pdf"));
-                pages.save(&mut File::create(&path)?)?;
+                pages.save_split(&mut doc, &mut File::create(&path)?)?;
                 total += path.metadata()?.len();
                 if total > 1024 * 1024 * 1024 {
                     return Err("拆分结果超过 1 GiB".into());
@@ -436,6 +459,44 @@ fn shares_streams_when_extracting_multiple_pages() -> Result<()> {
     assert!(image.content.len() < 4096);
     assert_eq!(image.decompressed_content_with_limit(4096)?, vec![1; 4096]);
     assert_eq!(pages.out.objects.len(), 4);
+    Ok(())
+}
+
+#[test]
+fn split_restores_shared_resources_and_reports_buffered_write_failures() -> Result<()> {
+    use lopdf::dictionary;
+    let mut doc = Document::new();
+    doc.max_id = 1;
+    let compressed = doc.add_object(Stream::new(dictionary! {}, vec![42; 4096]));
+    let raw = doc.add_object(Stream::new(dictionary! {}, vec![0, 1, 2]));
+    let data = doc.get_object(raw)?.as_stream()?.content.as_ptr();
+    let resources = doc.add_object(dictionary! {"XObject"=>dictionary! {"Raw"=>raw}});
+    let parent = doc.add_object(dictionary! {
+        "MediaBox"=>vec![0.into(),0.into(),100.into(),100.into()], "Resources"=>resources
+    });
+    for _ in 0..2 {
+        let page =
+            doc.add_object(dictionary! {"Type"=>"Page","Parent"=>parent,"Contents"=>compressed});
+        let mut pages = Pages::new();
+        pages.add(&doc, page)?;
+        let mut bytes = vec![];
+        pages.save_split(&mut doc, &mut bytes)?;
+        let saved = Document::load_mem(&bytes)?;
+        let image = saved.get_object(compressed)?.as_stream()?;
+        assert!(image.content.len() < 4096);
+        assert_eq!(image.decompressed_content_with_limit(4096)?, vec![42; 4096]);
+        assert_eq!(saved.get_object(raw)?.as_stream()?.content, [0, 1, 2]);
+        let restored = doc.get_object(raw)?.as_stream()?;
+        assert_eq!(restored.content.as_ptr(), data);
+        assert!(!restored.allows_compression);
+    }
+    let page = doc.add_object(dictionary! {"Type"=>"Page","Parent"=>parent});
+    let mut pages = Pages::new();
+    pages.add(&doc, page)?;
+    let mut short = [0; 12];
+    assert!(pages
+        .save_split(&mut doc, &mut short.as_mut_slice())
+        .is_err());
     Ok(())
 }
 

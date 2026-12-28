@@ -2,7 +2,7 @@ use super::{publish_group, table, Result, Success};
 use calamine::{Data, DataRef, Reader, Sheets, Xlsx, XlsxError};
 use std::{
     fs::File,
-    io::{BufWriter, Read, Seek, Write},
+    io::{self, BufWriter, Read, Seek, Write},
     path::Path,
 };
 use table::{EmitRow, NextRow};
@@ -18,7 +18,7 @@ pub fn part(zip: &mut ZipWriter<impl Write + Seek>, name: &str, data: &str) -> R
     Ok(())
 }
 
-pub(super) fn book(next: &mut NextRow, to: &str, w: impl Write + Seek) -> Result<()> {
+pub(super) fn book(next: &mut NextRow, to: &str, w: impl Write + Seek + Send) -> Result<()> {
     write_book(to, w, |emit| {
         let mut row = csv::StringRecord::new();
         while next(&mut row)? {
@@ -30,7 +30,7 @@ pub(super) fn book(next: &mut NextRow, to: &str, w: impl Write + Seek) -> Result
 
 fn write_book(
     to: &str,
-    w: impl Write + Seek,
+    w: impl Write + Seek + Send,
     produce: impl FnOnce(&mut EmitRow) -> Result<()>,
 ) -> Result<()> {
     if to == "html" {
@@ -80,10 +80,74 @@ fn write_book(
             r#"<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" office:version="1.2"><office:body><office:spreadsheet><table:table table:name="Sheet1">"#,
         )?;
     }
-    rows(produce, to, BufWriter::new(&mut z))?;
+    write_rows(produce, to, &mut z)?;
     z.finish()?.flush()?;
     Ok(())
 }
+
+// 小工作表直接压缩。超过阈值后只把 XML 分块交给一个线程，行解析和校验仍然串行。
+const SERIAL_LIMIT: usize = 512 * 1024;
+fn write_rows(
+    produce: impl FnOnce(&mut EmitRow) -> Result<()>,
+    to: &str,
+    out: &mut (impl Write + Send),
+) -> Result<()> {
+    struct Blocks<F>(F);
+    impl<F: FnMut(&[u8]) -> io::Result<()>> Write for Blocks<F> {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            (self.0)(bytes)?;
+            Ok(bytes.len())
+        }
+        // 这里只接收完整的块，底层写入在压缩线程退出后统一刷新。
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    std::thread::scope(|scope| -> Result<()> {
+        let mut direct = Some(&mut *out);
+        let mut worker = None;
+        let mut remaining = SERIAL_LIMIT;
+        let submit = |bytes: &[u8]| -> io::Result<()> {
+            if let Some(target) = direct.as_mut() {
+                if bytes.len() <= remaining {
+                    remaining -= bytes.len();
+                    return target.write_all(bytes);
+                }
+            }
+            if let Some(target) = direct.take() {
+                let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(2);
+                let task = std::thread::Builder::new().spawn_scoped(
+                    scope,
+                    move || -> io::Result<()> {
+                        for block in rx {
+                            target.write_all(&block)?;
+                        }
+                        Ok(())
+                    },
+                )?;
+                worker = Some((tx, task));
+            }
+            let (tx, _) = worker.as_ref().ok_or(io::ErrorKind::BrokenPipe)?;
+            tx.send(bytes.to_vec())
+                .map_err(|_| io::ErrorKind::BrokenPipe.into())
+        };
+        let result = rows(
+            produce,
+            to,
+            BufWriter::with_capacity(64 * 1024, Blocks(submit)),
+        );
+        // 先关闭发送端。写入失败时保留原始 I/O 错误，不能只报告队列已断开。
+        if let Some((tx, task)) = worker {
+            drop(tx);
+            task.join().map_err(|_| "表格压缩线程异常")??;
+        }
+        result
+    })?;
+    out.flush()?;
+    Ok(())
+}
+
 fn rows(
     produce: impl FnOnce(&mut EmitRow) -> Result<()>,
     to: &str,
@@ -118,17 +182,22 @@ fn rows(
         }
         out.write_all(open.as_bytes())?;
         for field in r {
-            super::data::check_xml(field)?;
-            // UTF-16 码元数不会超过 UTF-8 字节数。
-            if field.len() > 32767 && field.encode_utf16().count() > 32767 {
-                return Err("单元格过长或包含非法字符".into());
+            // 短字段的 UTF-16 长度不超过 UTF-8 字节数。U+FFFE 和 U+FFFF 的 UTF-8 首字节都是 EF。
+            let mut value = field;
+            if field.len() > 32767
+                || field
+                    .bytes()
+                    .any(|b| matches!(b, 0..=31 | 0xef | b'<' | b'>' | b'&' | b'"' | b'\''))
+            {
+                super::data::check_xml(field)?;
+                if field.len() > 32767 && field.encode_utf16().count() > 32767 {
+                    return Err("单元格过长或包含非法字符".into());
+                }
+                if super::data::escape_into(field, &mut escaped) {
+                    value = &escaped;
+                }
             }
             // 编号、长数字和以等号开头的内容都按字符串写入。
-            let value = if super::data::escape_into(field, &mut escaped) {
-                &escaped
-            } else {
-                field
-            };
             out.write_all(start_cell.as_bytes())?;
             out.write_all(value.as_bytes())?;
             out.write_all(end_cell.as_bytes())?;
@@ -383,11 +452,68 @@ fn mixed_cells_do_not_reuse_previous_escape_output() -> Result<()> {
             "<tr><td>A</td><td>B</td><td>=1+2</td><td>中</td><td>文</td><td>尾</td></tr></table>"
         )
     );
+    let legal = format!("{}Ａ", "🙂".repeat(16_383));
     for to in ["xlsx", "ods", "html"] {
-        for bad in ["ok\nx\u{1}\n".to_owned(), "🙂".repeat(16384)] {
+        book(
+            &mut table::csv_rows(legal.as_bytes(), "csv"),
+            to,
+            std::io::Cursor::new(Vec::new()),
+        )?;
+        for bad in [
+            "ok\nx\u{1}\n".to_owned(),
+            "甲\u{fffe}乙".to_owned(),
+            "&\u{ffff}".to_owned(),
+            "🙂".repeat(16384),
+        ] {
             let mut output = std::io::Cursor::new(Vec::new());
             assert!(book(&mut table::csv_rows(bad.as_bytes(), "csv"), to, &mut output).is_err());
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn streamed_sheet_errors_are_not_replaced_by_pipe_errors() -> Result<()> {
+    use std::io::{Cursor, Error, ErrorKind};
+
+    // 使用有容量上限的输出，保证错误发生在多批写入后，且后面仍有数据要交付。
+    let payload = "a".repeat(16 * 1024);
+    let row = csv::StringRecord::from(vec![payload.as_str()]);
+    let mut data = vec![0u8; SERIAL_LIMIT + 256 * 1024];
+    let mut output = Cursor::new(data.as_mut_slice());
+    let error = write_rows(
+        |emit| {
+            for _ in 0..(SERIAL_LIMIT / payload.len() + 128) {
+                emit(&row)?;
+            }
+            Ok(())
+        },
+        "xlsx",
+        &mut output,
+    )
+    .unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<Error>().map(Error::kind),
+        Some(ErrorKind::WriteZero)
+    );
+
+    // 已经写出多批 XML 时才遇到非法字符，不能发布部分工作簿或遗留临时目录。
+    let input = tempfile::tempdir()?;
+    let path = input.path().join("late.csv");
+    let mut file = BufWriter::new(File::create(&path)?);
+    for _ in 0..(SERIAL_LIMIT / payload.len() + 32) {
+        writeln!(file, "{payload}")?;
+    }
+    writeln!(file, "末行\u{ffff}")?;
+    file.flush()?;
+    drop(file);
+    for target in ["xlsx", "ods"] {
+        let dest = tempfile::tempdir()?;
+        let error = convert(&path, "csv", target, dest.path(), "late")
+            .err()
+            .expect("非法字符应使整个转换失败");
+        assert_eq!(error.to_string(), "文本包含 XML 不允许的字符");
+        assert!(std::fs::read_dir(dest.path())?.next().is_none());
     }
     Ok(())
 }

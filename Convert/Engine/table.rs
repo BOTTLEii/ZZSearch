@@ -147,11 +147,28 @@ impl<'de, F: FnMut(Option<&str>) -> Result<()>> DeserializeSeed<'de> for &mut Ta
     }
 }
 
+// 直接借用分块输入中的列名。转义或跨块读取无法借用时，复用行解析器的缓冲。
 struct Key<'a>(&'a mut String);
-impl<'de> DeserializeSeed<'de> for Key<'_> {
-    type Value = ();
-    fn deserialize<D: Deserializer<'de>>(self, de: D) -> std::result::Result<(), D::Error> {
-        String::deserialize_in_place(de, self.0)
+impl<'a, 'de: 'a> DeserializeSeed<'de> for Key<'a> {
+    type Value = &'a str;
+    fn deserialize<D: Deserializer<'de>>(
+        self,
+        de: D,
+    ) -> std::result::Result<Self::Value, D::Error> {
+        de.deserialize_str(self)
+    }
+}
+impl<'a, 'de: 'a> Visitor<'de> for Key<'a> {
+    type Value = &'a str;
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("JSON 字段名")
+    }
+    fn visit_borrowed_str<E>(self, key: &'de str) -> std::result::Result<Self::Value, E> {
+        Ok(key)
+    }
+    fn visit_str<E>(self, key: &str) -> std::result::Result<Self::Value, E> {
+        key.clone_into(self.0);
+        Ok(self.0)
     }
 }
 
@@ -162,12 +179,8 @@ impl<'de, F> Visitor<'de> for &mut TableRows<F> {
     }
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<(), A::Error> {
         let mut pos = 0;
-        while map.next_key_seed(Key(&mut self.key))?.is_some() {
-            if self
-                .header
-                .get(pos)
-                .is_none_or(|name| name.as_ref() != self.key)
-            {
+        while let Some(key) = map.next_key_seed(Key(&mut self.key))? {
+            if self.header.get(pos).is_none_or(|name| name.as_ref() != key) {
                 // 仅为换序的宽表建立索引。共享表头字符串，避免复制长列名。
                 if self.columns.is_empty() && self.header.len() > 16 {
                     self.columns = self
@@ -180,10 +193,10 @@ impl<'de, F> Visitor<'de> for &mut TableRows<F> {
                 }
                 pos = if self.columns.is_empty() {
                     self.header
-                        .binary_search_by(|name| name.as_ref().cmp(&self.key))
+                        .binary_search_by(|name| name.as_ref().cmp(key))
                         .ok()
                 } else {
-                    self.columns.get(self.key.as_str()).copied()
+                    self.columns.get(key).copied()
                 }
                 .ok_or_else(|| A::Error::custom("各行字段不一致"))?;
             }
@@ -237,9 +250,9 @@ impl<'de> Visitor<'de> for Field<'_> {
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<(), A::Error> {
         use serde::de::value::MapAccessDeserializer;
         if let Some(object) = self.1 {
-            let key = &mut object.key;
+            let scratch = &mut object.key;
             let mut first = true;
-            while map.next_key_seed(Key(key))?.is_some() {
+            while let Some(key) = map.next_key_seed(Key(scratch))? {
                 // 任意精度数字也可能以映射的形式交给访问器。交还首键，保留库的解释规则。
                 if first && key.starts_with('$') {
                     match Value::deserialize(MapAccessDeserializer::new(WithFirstKey(
@@ -257,7 +270,7 @@ impl<'de> Visitor<'de> for Field<'_> {
                 }
                 let (value, seen) = match object.fields.get_mut(key) {
                     Some(slot) => slot,
-                    None => object.fields.entry(key.clone()).or_default(),
+                    None => object.fields.entry(key.to_owned()).or_default(),
                 };
                 map.next_value_seed(Field(value, None))?;
                 *seen = true;
@@ -383,8 +396,82 @@ pub fn format_array(
     Ok(())
 }
 
-// 只找第一层的逗号，字符串里的引号、转义符和括号不影响分块。语法仍由反序列化器检查。
+// 每个字节对应一位。只定位数组的分块边界，语法和字段仍由同一个 JSON 反序列化器检查。
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,popcnt")]
+fn array_break_blocks(bytes: &[u8]) -> Option<usize> {
+    use std::arch::x86_64::*;
+    let mut split = None;
+    let mut quoted = 0u32;
+    let mut depth = 0i32;
+    let mut escaped = false;
+    for (i, chunk) in bytes.chunks_exact(32).enumerate() {
+        // 按值读取完整的 32 字节，向量允许任意位模式，不要求输入地址对齐。
+        let x = unsafe { std::mem::transmute::<[u8; 32], __m256i>(chunk.try_into().unwrap()) };
+        let mask = |data, c| {
+            _mm256_movemask_epi8(_mm256_cmpeq_epi8(data, _mm256_set1_epi8(c as i8))) as u32
+        };
+        let mut quotes = mask(x, b'"');
+        let mut slashes = mask(x, b'\\');
+        // 每个未转义的反斜杠使下一字节失效，末位的影响延续到下一块。
+        if escaped {
+            quotes &= !1;
+            slashes &= !1;
+            escaped = false;
+        }
+        while slashes != 0 {
+            let n = slashes.trailing_zeros();
+            slashes &= slashes - 1;
+            if n == 31 {
+                escaped = true;
+                break;
+            }
+            let next = 2u32 << n;
+            slashes &= !next;
+            quotes &= !next;
+        }
+        // 引号的前缀异或标记字符串内部。方括号和花括号只相差 0x20。
+        let mut inside = quotes;
+        for shift in [1, 2, 4, 8, 16] {
+            inside ^= inside << shift;
+        }
+        inside ^= quoted;
+        quoted = ((inside as i32) >> 31) as u32;
+        let folded = _mm256_or_si256(x, _mm256_set1_epi8(32));
+        let open = mask(folded, b'{') & !inside;
+        let close = mask(folded, b'}') & !inside;
+        let nesting =
+            |bits: u32| (open & bits).count_ones() as i32 - (close & bits).count_ones() as i32;
+        // 只在后半段从右往左找第一层的逗号，前半段只累计深度。
+        if i >= bytes.len() / 64 {
+            let mut commas = mask(x, b',') & !inside;
+            while commas != 0 {
+                let bit = 31 - commas.leading_zeros();
+                let earlier = (1u32 << bit) - 1;
+                if depth + nesting(earlier) == 1 {
+                    split = Some(i * 32 + bit as usize);
+                    break;
+                }
+                commas &= earlier;
+            }
+        }
+        depth += nesting(u32::MAX);
+    }
+    split
+}
+
 fn array_break(bytes: &[u8]) -> Option<usize> {
+    #[cfg(target_arch = "x86_64")]
+    if bytes.len().is_multiple_of(64)
+        && std::arch::is_x86_feature_detected!("avx2")
+        && std::arch::is_x86_feature_detected!("popcnt")
+    {
+        return unsafe { array_break_blocks(bytes) };
+    }
+    array_break_scalar(bytes)
+}
+
+fn array_break_scalar(bytes: &[u8]) -> Option<usize> {
     let mut depth = 0usize;
     let mut quoted = false;
     let mut escaped = false;
@@ -411,16 +498,17 @@ fn array_break(bytes: &[u8]) -> Option<usize> {
     split.filter(|&i| i >= bytes.len() / 2)
 }
 
+const JSON_BLOCK: usize = 128 * 1024;
+
 fn array_stream<S>(reader: &mut impl Read, seed: &mut S) -> Result<bool>
 where
     for<'a, 'de> &'a mut S: DeserializeSeed<'de, Value = ()>,
 {
-    const BLOCK: usize = 128 * 1024;
-    let mut data = Vec::with_capacity(BLOCK + 1);
+    let mut data = Vec::with_capacity(JSON_BLOCK + 1);
     loop {
-        let rest = BLOCK - data.len();
+        let rest = JSON_BLOCK - data.len();
         reader.take(rest as u64).read_to_end(&mut data)?;
-        let last = data.len() < BLOCK;
+        let last = data.len() < JSON_BLOCK;
         let split = if last {
             data.len()
         } else if let Some(i) = array_break(&data) {
@@ -451,21 +539,46 @@ where
     for<'a, 'de> &'a mut S: DeserializeSeed<'de, Value = ()>,
 {
     let (file, _) = super::limited_reader(file, 16)?;
-    let mut reader = BufReader::new(file);
+    let mut reader = BufReader::with_capacity(JSON_BLOCK, file);
     while reader.fill_buf()?.starts_with(b"\xef\xbb\xbf") {
         reader.consume(3);
     }
     let mut empty = true;
     if source == "jsonl" {
-        let mut line = String::new();
-        while reader.read_line(&mut line)? != 0 {
+        // 完整的行直接借用读取缓冲，只有跨块的行才需要拼接。最后一行可以没有换行符。
+        let mut tail = Vec::new();
+        let mut parse = |bytes: &[u8]| -> Result<()> {
+            let line = std::str::from_utf8(bytes)?;
             if !line.trim().is_empty() {
-                let mut de = serde_json::Deserializer::from_str(&line);
+                let mut de = serde_json::Deserializer::from_str(line);
                 (&mut seed).deserialize(&mut de)?;
                 de.end()?;
                 empty = false;
             }
-            line.clear();
+            Ok(())
+        };
+        loop {
+            let buf = reader.fill_buf()?;
+            if buf.is_empty() {
+                break;
+            }
+            let mut start = 0;
+            for end in memchr::memchr_iter(b'\n', buf) {
+                if tail.is_empty() {
+                    parse(&buf[start..=end])?;
+                } else {
+                    tail.extend_from_slice(&buf[start..=end]);
+                    parse(&tail)?;
+                    tail.clear();
+                }
+                start = end + 1;
+            }
+            tail.extend_from_slice(&buf[start..]);
+            let len = buf.len();
+            reader.consume(len);
+        }
+        if !tail.is_empty() {
+            parse(&tail)?;
         }
     } else {
         empty = array_stream(&mut reader, &mut seed)?;
@@ -594,6 +707,37 @@ fn streams_rows_and_rejects_trailing_data() -> Result<()> {
         assert!(write(&path, "json", "jsonl", Vec::new()).is_err());
     }
     Ok(())
+}
+
+#[test]
+fn jsonl_lines_may_split_inside_a_character_or_escaped_key() -> Result<()> {
+    let file = tempfile::NamedTempFile::new()?;
+    for key in ["列", r"\u5217"] {
+        // 多字节列名或转义序列刚好从块末的最后一个字节开始。
+        let first = "{\"列\":\"1\"}\r\n";
+        let spaces = " ".repeat(JSON_BLOCK - first.len() - 3);
+        let data = format!("{first}{spaces}{{\"{key}\":\"2\"}}\n\n{{\"列\":\"3\"}}");
+        std::fs::write(file.path(), data)?;
+        let mut output = Vec::new();
+        write(file.path(), "jsonl", "csv", &mut output)?;
+        assert_eq!(output, "列\n1\n2\n3\n".as_bytes());
+    }
+    Ok(())
+}
+
+#[test]
+fn array_separators_match_across_quote_and_escape_boundaries() {
+    for pad in 0..64 {
+        for escapes in [0, 1, 2, 15, 16, 32] {
+            let text = format!("{}{}\",{{[]}}甲", " ".repeat(pad), "\\".repeat(escapes));
+            let item = serde_json::json!({"x": [text, [true, false]], "y": ","});
+            let bytes = format!("[{}null]", format!("{item},").repeat(10));
+            for part in [64, 128, 256] {
+                let prefix = &bytes.as_bytes()[..part];
+                assert_eq!(array_break(prefix), array_break_scalar(prefix));
+            }
+        }
+    }
 }
 
 #[test]

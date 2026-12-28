@@ -189,17 +189,54 @@ pub(super) fn read_common(path: &Path, animate_gif: bool) -> Result<Source> {
     Ok(Source::Still(image))
 }
 
-pub fn white_background(image: DynamicImage) -> RgbImage {
-    if !image.color().has_alpha() {
-        return image.into_rgb8();
+fn blend(c: u8, alpha: u8) -> u8 {
+    255 - (((255 - c) as u16 * alpha as u16 + 127) / 255) as u8
+}
+
+// 每四个 RGBA 像素原地压成 12 字节。先取整组再写，后续输入不会被覆盖。
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "ssse3")]
+fn matte_ssse3<const BGR: bool>(bytes: &mut [u8]) {
+    use std::arch::x86_64::*;
+    let alpha_indices = _mm_setr_epi8(3, 3, 3, 3, 7, 7, 7, 7, 11, 11, 11, 11, 15, 15, 15, 15);
+    // 生成位图时直接按 BGR 排列，省去整幅图的第二次通道交换。
+    let rgb_indices = if BGR {
+        _mm_setr_epi8(2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13, 12, -1, -1, -1, -1)
+    } else {
+        _mm_setr_epi8(0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, -1, -1, -1, -1)
+    };
+    let max = _mm_set1_epi8(-1);
+    let zero = _mm_setzero_si128();
+    // 0..=65025 上，(x + 127) / 255 恰好等于 (x + 128) * 257 的高 16 位。
+    let multiply = |v, a| {
+        _mm_mulhi_epu16(
+            _mm_add_epi16(_mm_mullo_epi16(v, a), _mm_set1_epi16(128)),
+            _mm_set1_epi16(257),
+        )
+    };
+    for i in 0..bytes.len() / 16 {
+        let group: [u8; 16] = bytes[i * 16..][..16].try_into().unwrap();
+        // 两次转换都按值复制，字节数组和整数向量同宽，任意位模式均有效。
+        let pixels = unsafe { std::mem::transmute::<[u8; 16], __m128i>(group) };
+        let alpha = _mm_shuffle_epi8(pixels, alpha_indices);
+        let inv = _mm_xor_si128(max, pixels);
+        let low = multiply(_mm_unpacklo_epi8(inv, zero), _mm_unpacklo_epi8(alpha, zero));
+        let high = multiply(_mm_unpackhi_epi8(inv, zero), _mm_unpackhi_epi8(alpha, zero));
+        let rgb = _mm_xor_si128(max, _mm_packus_epi16(low, high));
+        let packed = _mm_shuffle_epi8(rgb, rgb_indices);
+        let out = unsafe { std::mem::transmute::<__m128i, [u8; 16]>(packed) };
+        bytes[i * 12..][..12].copy_from_slice(&out[..12]);
     }
-    let rgba = image.into_rgba8();
-    let (w, h) = rgba.dimensions();
-    let mut bytes = rgba.into_raw();
+}
+
+fn matte_groups<const BGR: bool>(bytes: &mut [u8]) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("ssse3") {
+        // 仅在运行机支持 SSSE3 时调用，其他机器继续走通用分组路径。
+        return unsafe { matte_ssse3::<BGR>(bytes) };
+    }
     // 每次先读完 16 个像素再原地缩为 RGB，写入不会覆盖下一组。透明区按 8 像素批量混色。
-    let blend = |c: u8, alpha: u8| 255 - (((255 - c) as u16 * alpha as u16 + 127) / 255) as u8;
-    let full = bytes.len() / 64;
-    for i in 0..full {
+    for i in 0..bytes.len() / 64 {
         let mut pixels: [u8; 64] = bytes[i * 64..][..64].try_into().unwrap();
         let dst = i * 48;
         if pixels.chunks_exact(4).fold(u8::MAX, |a, p| a & p[3]) == 255 {
@@ -220,16 +257,114 @@ pub fn white_background(image: DynamicImage) -> RgbImage {
             }
         }
     }
+    if BGR {
+        let n = bytes.len() / 4 * 3;
+        swap_red_blue(&mut bytes[..n]);
+    }
+}
+
+fn swap_red_blue(bytes: &mut [u8]) {
+    for pixel in bytes.chunks_exact_mut(3) {
+        pixel.swap(0, 2);
+    }
+}
+
+fn composite<const BGR: bool>(image: image::RgbaImage) -> Vec<u8> {
+    let len = image.width() as usize * image.height() as usize * 4;
+    let mut bytes = image.into_raw();
+    bytes.truncate(len);
+    let full = bytes.len() / 64;
+    matte_groups::<BGR>(&mut bytes[..full * 64]);
     let mut dst = full * 48;
     for src in (full * 64..bytes.len()).step_by(4) {
         let alpha = bytes[src + 3];
         for c in 0..3 {
             bytes[dst + c] = blend(bytes[src + c], alpha);
         }
+        if BGR {
+            bytes.swap(dst, dst + 2);
+        }
         dst += 3;
     }
     bytes.truncate(dst);
+    bytes
+}
+
+pub fn white_background(image: DynamicImage) -> RgbImage {
+    if !image.color().has_alpha() {
+        return image.into_rgb8();
+    }
+    let rgba = image.into_rgba8();
+    let (w, h) = rgba.dimensions();
+    let bytes = composite::<false>(rgba);
     RgbImage::from_raw(w, h, bytes).expect("每个像素已写入三个通道")
+}
+
+// 这里只输出白底 24 位 BMP。像素按行从下向上写入，每行补齐到 4 字节。
+fn write_bmp(image: DynamicImage, mut out: impl Write) -> Result<()> {
+    let (width, height) = (image.width(), image.height());
+    check(width, height)?;
+    let row = width as usize * 3;
+    let pad = (4 - row % 4) % 4;
+    let size = (row + pad) as u32 * height;
+    // 14 字节文件头与 40 字节 BITMAPINFOHEADER。尺寸上限保证文件长度在 u32 内。
+    let mut header = [0u8; 54];
+    header[..2].copy_from_slice(b"BM");
+    header[2..6].copy_from_slice(&(size + 54).to_le_bytes());
+    header[10] = 54;
+    header[14] = 40;
+    header[18..22].copy_from_slice(&width.to_le_bytes());
+    header[22..26].copy_from_slice(&height.to_le_bytes());
+    header[26] = 1;
+    header[28] = 24;
+    header[34..38].copy_from_slice(&size.to_le_bytes());
+    out.write_all(&header)?;
+    let data = if image.color().has_alpha() {
+        composite::<true>(image.into_rgba8())
+    } else {
+        let mut bytes = image.into_rgb8().into_raw();
+        swap_red_blue(&mut bytes);
+        bytes
+    };
+    for pixels in data[..row * height as usize].rchunks_exact(row) {
+        out.write_all(pixels)?;
+        if pad != 0 {
+            out.write_all(&[0; 3][..pad])?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn bitmap_preserves_header_padding_orientation_and_color() -> Result<()> {
+    use std::io::Cursor;
+    for (w, h) in [
+        (1, 1),
+        (2, 7),
+        (3, 5),
+        (4, 6),
+        (15, 1),
+        (16, 1),
+        (17, 3),
+        (63, 19),
+        (257, 256),
+        (MAX_SIDE, 1),
+        (1, MAX_SIDE),
+    ] {
+        let sample = DynamicImage::ImageRgba8(image::RgbaImage::from_fn(w, h, |x, y| {
+            image::Rgba([x as u8, y as u8, (x + 2 * y) as u8, (x + 53 * y) as u8])
+        }));
+        for input in [DynamicImage::ImageRgb8(sample.to_rgb8()), sample] {
+            let mut expected = Cursor::new(Vec::new());
+            white_background(input.clone()).write_to(&mut expected, ImageFormat::Bmp)?;
+            let mut bytes = Vec::new();
+            write_bmp(input, &mut bytes)?;
+            assert_eq!(bytes, expected.into_inner(), "{w} x {h}");
+        }
+    }
+    let mut short = [0; 57];
+    assert!(write_bmp(DynamicImage::new_rgb8(1, 1), Cursor::new(&mut short[..])).is_err());
+    Ok(())
 }
 
 #[test]
@@ -262,7 +397,7 @@ fn matte_reuses_rgba_and_preserves_rounding() {
     }
 }
 
-pub fn write(path: &Path, ext: &str, quality: u8, mut out: impl Write + Seek) -> Result<()> {
+pub fn write(path: &Path, ext: &str, quality: u8, mut out: impl Write + Seek + Send) -> Result<()> {
     let img = if matches!(ext, "gif" | "webp" | "apng")
         && matches!(extension(path).as_str(), "gif" | "webp" | "apng" | "png")
     {
@@ -295,7 +430,7 @@ pub fn write(path: &Path, ext: &str, quality: u8, mut out: impl Write + Seek) ->
         "jpg" | "jfif" => {
             JpegEncoder::new_with_quality(&mut out, quality).encode_image(&white_background(img))?
         }
-        "bmp" => white_background(img).write_to(&mut out, ImageFormat::Bmp)?,
+        "bmp" => write_bmp(img, &mut out)?,
         "ico" => {
             let small = if img.width().max(img.height()) > 256 {
                 img.thumbnail(256, 256)

@@ -27,7 +27,7 @@ pub fn extract(path: &Path) -> Result<String> {
 }
 
 fn finish(
-    mut d: Document,
+    d: &mut Document,
     pages: lopdf::ObjectId,
     kids: Vec<Object>,
     out: &mut impl Write,
@@ -85,8 +85,8 @@ impl RasterPdf {
         self.kids.push(page.into());
         Ok(())
     }
-    pub fn save(self, out: &mut impl Write) -> Result<()> {
-        finish(self.doc, self.pages, self.kids, out)
+    pub fn save(mut self, out: &mut impl Write) -> Result<()> {
+        finish(&mut self.doc, self.pages, self.kids, out)
     }
 }
 pub fn images(paths: &[PathBuf], out: &mut impl Write) -> Result<()> {
@@ -542,7 +542,7 @@ pub(super) fn layout(blocks: Vec<Block>, out: &mut impl Write) -> Result<()> {
         kids.push(d.add_object(dictionary!{"Type"=>"Page","Parent"=>pages,"MediaBox"=>vec![0.into(),0.into(),595.into(),842.into()],"Resources"=>dictionary!{"Font"=>dictionary!{"F"=>font},"XObject"=>sheet.images},"Contents"=>contents}).into());
     }
     d.compress();
-    finish(d, pages, kids, out)
+    finish(&mut d, pages, kids, out)
 }
 #[test]
 fn text_layer() -> Result<()> {
